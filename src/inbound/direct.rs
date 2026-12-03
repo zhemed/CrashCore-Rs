@@ -65,6 +65,7 @@ async fn serve_tcp(router: Arc<Router>, tag: String, listener: tokio::net::TcpLi
                     inbound_type: "direct".to_string(),
                     source: peer,
                     destination: crate::outbound::Endpoint::Ip(destination),
+                    origin_destination: None,
                     network: Network::Tcp,
                     sniffed_domain: None,
                     sniffed_protocol: None,
@@ -75,8 +76,9 @@ async fn serve_tcp(router: Arc<Router>, tag: String, listener: tokio::net::TcpLi
                 match router.decide(&meta) {
                     RouteDecision::HijackDns => {
                         let dns = router.dns();
+                        let ctx = meta.dns_context();
                         tokio::spawn(async move {
-                            if let Err(err) = dns.handle_tcp_connection(stream).await {
+                            if let Err(err) = dns.handle_tcp_connection(stream, &ctx).await {
                                 log::debug(&format!("dns tcp connection closed: {err}"));
                             }
                         });
@@ -129,6 +131,7 @@ async fn serve_udp(
             inbound_type: "direct".to_string(),
             source: peer,
             destination: crate::outbound::Endpoint::Ip(listen),
+            origin_destination: None,
             network: Network::Udp,
             sniffed_domain: None,
             sniffed_protocol: None,
@@ -137,8 +140,9 @@ async fn serve_udp(
             RouteDecision::HijackDns => {
                 let router = router.clone();
                 let socket = socket.clone();
+                let ctx = meta.dns_context();
                 tokio::spawn(async move {
-                    let response = router.dns().handle_query(&payload).await;
+                    let response = router.dns().handle_query(&payload, &ctx).await;
                     if !response.is_empty() {
                         if let Err(err) = socket.send_to(&response, peer).await {
                             log::debug(&format!(

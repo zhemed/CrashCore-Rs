@@ -6,6 +6,7 @@
 //! - DNS：udp 上游 + fakeip + hosts + 域名规则 + 本地 .srs
 //! - 路由：hijack-dns + sniff + final
 
+pub mod cidr;
 pub mod cli;
 pub mod config;
 pub mod dns;
@@ -14,7 +15,9 @@ pub mod log;
 pub mod net;
 pub mod outbound;
 pub mod router;
+pub mod ruleset;
 pub mod runtime;
+pub mod srs;
 pub mod validate;
 
 /// 兼容的 sing-box 版本（管理器 probe_version 读取这个值，必须与上游发行版一致，
@@ -22,4 +25,4 @@ pub mod validate;
 pub const VERSION: &str = "1.13.18";
 
 /// Rust 内核自身版本。
-pub const KERNEL_VERSION: &str = "0.2.0";
+pub const KERNEL_VERSION: &str = "0.3.0";

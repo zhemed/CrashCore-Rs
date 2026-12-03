@@ -15,8 +15,9 @@ pub async fn handle_tcp(router: Arc<Router>, meta: ConnMeta, mut stream: TcpStre
                 "hijack dns over tcp from {} via inbound[{}]",
                 meta.source, meta.inbound
             ));
+            let ctx = meta.dns_context();
             let dns = router.dns();
-            if let Err(err) = dns.handle_tcp_connection(stream).await {
+            if let Err(err) = dns.handle_tcp_connection(stream, &ctx).await {
                 log::debug(&format!("dns tcp connection closed: {err}"));
             }
         }
@@ -29,7 +30,8 @@ pub async fn handle_tcp(router: Arc<Router>, meta: ConnMeta, mut stream: TcpStre
         }
         RouteDecision::Route(outbound) => {
             let destination = meta.destination.clone();
-            match outbound.dial_tcp(&destination).await {
+            let resolver = router.resolver_for(&outbound);
+            match outbound.dial_tcp(&destination, &resolver).await {
                 Ok(mut upstream) => {
                     let result = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
                     if let Err(err) = result {

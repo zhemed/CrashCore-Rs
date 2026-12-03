@@ -182,15 +182,18 @@ async fn handle_socks5(
         }
     };
 
-    let meta = ConnMeta {
+    let mut meta = ConnMeta {
         inbound: tag.clone(),
         inbound_type: "mixed".to_string(),
         source: peer,
         destination: destination.clone(),
+        origin_destination: None,
         network: Network::Tcp,
         sniffed_domain: None,
         sniffed_protocol: None,
     };
+    router.translate_destination(&mut meta);
+    let destination = meta.destination.clone();
     let outbound = match router.decide(&meta) {
         RouteDecision::Route(outbound) => outbound,
         RouteDecision::Reject => {
@@ -203,7 +206,8 @@ async fn handle_socks5(
         }
     };
 
-    let mut upstream = match outbound.dial_tcp(&destination).await {
+    let resolver = router.resolver_for(&outbound);
+    let mut upstream = match outbound.dial_tcp(&destination, &resolver).await {
         Ok(upstream) => upstream,
         Err(err) => {
             write_reply(&mut stream, REPLY_HOST_UNREACHABLE).await?;

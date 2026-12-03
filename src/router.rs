@@ -1,24 +1,28 @@
 //! 路由：规则匹配 + 动作分发（route / hijack-dns / sniff / reject）。
 //!
-//! M2 覆盖生产配置实际用到的形状：
+//! 覆盖生产配置实际用到的形状：
 //! - `route.rules[].inbound` 匹配 + `action: hijack-dns`
 //! - `action: sniff`（M4 前先当「继续匹配」处理）
 //! - `route.final` 默认出站
 //!
-//! 以及 domain / port / ip_cidr / network / protocol 等常用条件的匹配实现，
-//! 方便用户自定义 `add_route.json`。
+//! 以及 domain / port / ip_cidr / rule_set / network / protocol 等常用条件。
+//!
+//! 另外负责 fake-ip / reverse_mapping 反查：入站拿到的是 IP（可能是 fake IP），
+//! 路由前需要换成域名，才能按域名规则匹配并交给 hysteria2（M5）。
 
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use regex::Regex;
 
+use crate::cidr::Cidr;
 use crate::config;
-use crate::dns::DnsService;
+use crate::dns::{DnsQueryContext, DnsService, Resolver};
 use crate::log;
 use crate::outbound::{Endpoint, Outbound};
+use crate::ruleset::RuleSetStore;
 
 /// 网络类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,29 +45,36 @@ impl Network {
 pub struct ConnMeta {
     pub inbound: String,
     pub inbound_type: String,
-    pub source: std::net::SocketAddr,
+    pub source: SocketAddr,
     pub destination: Endpoint,
+    /// fake-ip 原始地址（路由时 destination 已被换成域名）。
+    pub origin_destination: Option<SocketAddr>,
     pub network: Network,
+    /// 用于规则匹配的域名：嗅探 / fake-ip 反查 / reverse_mapping 得到。
     pub sniffed_domain: Option<String>,
     pub sniffed_protocol: Option<String>,
 }
 
 impl ConnMeta {
-    /// 用于规则匹配的域名：嗅探到的优先，否则取目的地里的域名。
     fn match_domain(&self) -> Option<&str> {
         if let Some(domain) = self.sniffed_domain.as_deref() {
             return Some(domain);
         }
-        match &self.destination {
-            Endpoint::Domain(host, _) => Some(host.as_str()),
-            Endpoint::Ip(_) => None,
-        }
+        self.destination.domain()
     }
 
     fn destination_ip(&self) -> Option<IpAddr> {
         match &self.destination {
             Endpoint::Ip(addr) => Some(addr.ip()),
             Endpoint::Domain(_, _) => None,
+        }
+    }
+
+    /// DNS 查询上下文。
+    pub fn dns_context(&self) -> DnsQueryContext {
+        DnsQueryContext {
+            inbound: self.inbound.clone(),
+            source: Some(self.source),
         }
     }
 }
@@ -81,57 +92,6 @@ enum CompiledAction {
     HijackDns,
     Sniff,
     Reject,
-}
-
-#[derive(Debug)]
-struct Cidr {
-    network: IpAddr,
-    prefix: u8,
-}
-
-impl Cidr {
-    fn parse(text: &str) -> Result<Self> {
-        let (address, prefix) = match text.split_once('/') {
-            Some((address, prefix)) => {
-                let prefix: u8 = prefix
-                    .parse()
-                    .with_context(|| format!("invalid ip_cidr prefix in \"{text}\""))?;
-                (address, Some(prefix))
-            }
-            None => (text, None),
-        };
-        let network: IpAddr = address
-            .parse()
-            .with_context(|| format!("invalid ip_cidr \"{text}\""))?;
-        let prefix = prefix.unwrap_or(if network.is_ipv4() { 32 } else { 128 });
-        let max = if network.is_ipv4() { 32 } else { 128 };
-        if prefix > max {
-            bail!("invalid ip_cidr \"{text}\": prefix out of range");
-        }
-        Ok(Self { network, prefix })
-    }
-
-    fn contains(&self, address: IpAddr) -> bool {
-        match (self.network, address) {
-            (IpAddr::V4(network), IpAddr::V4(address)) => {
-                let mask = if self.prefix == 0 {
-                    0
-                } else {
-                    u32::MAX << (32 - self.prefix)
-                };
-                (u32::from(network) & mask) == (u32::from(address) & mask)
-            }
-            (IpAddr::V6(network), IpAddr::V6(address)) => {
-                let mask = if self.prefix == 0 {
-                    0
-                } else {
-                    u128::MAX << (128 - self.prefix)
-                };
-                (u128::from(network) & mask) == (u128::from(address) & mask)
-            }
-            _ => false,
-        }
-    }
 }
 
 struct CompiledRule {
@@ -182,14 +142,9 @@ impl CompiledRule {
                 format!("route rule[{index}] invalid domain_regex \"{pattern}\"")
             })?);
         }
-
         let mut ip_cidr = Vec::new();
         for text in &rule.ip_cidr.0 {
             ip_cidr.push(Cidr::parse(text).with_context(|| format!("route rule[{index}]"))?);
-        }
-
-        if action_is_route(&action) {
-            // 目标出站是否存在在 Router::new 里统一校验。
         }
 
         Ok(Self {
@@ -209,7 +164,7 @@ impl CompiledRule {
         })
     }
 
-    fn matches(&self, meta: &ConnMeta) -> bool {
+    fn matches(&self, meta: &ConnMeta, rule_sets: &RuleSetStore) -> bool {
         if !self.inbound.is_empty() && !self.inbound.iter().any(|item| item == &meta.inbound) {
             return false;
         }
@@ -274,8 +229,22 @@ impl CompiledRule {
             }
         }
         if !self.rule_set.is_empty() {
-            // M3：本地 .srs 规则集加载后在这里匹配。
-            return false;
+            let domain = meta.match_domain().map(str::to_ascii_lowercase);
+            let address = meta.destination_ip();
+            let matched = self.rule_set.iter().any(|tag| {
+                let Some(set) = rule_sets.get(tag) else {
+                    return false;
+                };
+                match (&domain, address) {
+                    (Some(domain), Some(address)) => set.match_addresses(Some(domain), &[address]),
+                    (Some(domain), None) => set.match_domain(domain),
+                    (None, Some(address)) => set.match_addresses(None, &[address]),
+                    (None, None) => false,
+                }
+            });
+            if !matched {
+                return false;
+            }
         }
         if !self.protocol.is_empty() {
             let Some(protocol) = meta.sniffed_protocol.as_deref() else {
@@ -289,22 +258,11 @@ impl CompiledRule {
     }
 }
 
-fn action_is_route(action: &CompiledAction) -> bool {
-    matches!(action, CompiledAction::Route(_))
-}
-
-/// 域名后缀匹配：`example.com` 命中 `example.com` 与 `*.example.com` 的子域。
+/// 域名后缀匹配：`example.com` 命中 `example.com` 与其子域。
 fn match_domain_suffix(domain: &str, suffixes: &[String]) -> bool {
-    for suffix in suffixes {
-        let suffix = suffix.to_ascii_lowercase();
-        if suffix == "*" {
-            return true;
-        }
-        if domain == suffix || domain.ends_with(&format!(".{suffix}")) {
-            return true;
-        }
-    }
-    false
+    suffixes
+        .iter()
+        .any(|suffix| crate::dns::rules::domain_suffix_match(domain, suffix))
 }
 
 /// 路由实例。
@@ -313,10 +271,16 @@ pub struct Router {
     outbounds: HashMap<String, Arc<Outbound>>,
     default_outbound: Arc<Outbound>,
     dns: Arc<DnsService>,
+    rule_sets: Arc<RuleSetStore>,
+    default_resolver: Option<String>,
 }
 
 impl Router {
-    pub fn new(config: &config::Config) -> Result<Self> {
+    pub fn new(
+        config: &config::Config,
+        dns: Arc<DnsService>,
+        rule_sets: Arc<RuleSetStore>,
+    ) -> Result<Self> {
         if config.outbounds.is_empty() {
             bail!("missing outbounds");
         }
@@ -345,6 +309,11 @@ impl Router {
                         Arc::new(Outbound::Direct {
                             tag: outbound.tag.clone(),
                             mark: outbound_mark,
+                            domain_resolver: if outbound.domain_resolver.is_empty() {
+                                None
+                            } else {
+                                Some(outbound.domain_resolver.clone())
+                            },
                         }),
                     );
                 }
@@ -373,7 +342,7 @@ impl Router {
             }
         }
 
-        // 2. 展开 selector（固定选第一个已加载的成员；M2 没有切换 API）。
+        // 2. 展开 selector（固定选第一个已加载的成员；M5 之前没有切换 API）。
         for selector in selectors {
             let mut chosen: Option<Arc<Outbound>> = None;
             for member in &selector.outbounds {
@@ -419,16 +388,19 @@ impl Router {
             }
             rules.push(compiled);
         }
-        if config.route.default_domain_resolver.is_empty() {
-            log::debug("route.default_domain_resolver is empty");
-        }
 
-        let dns = Arc::new(DnsService::from_config(&config.dns, mark));
+        let default_resolver = if config.route.default_domain_resolver.is_empty() {
+            None
+        } else {
+            Some(config.route.default_domain_resolver.clone())
+        };
         Ok(Self {
             rules,
             outbounds,
             default_outbound,
             dns,
+            rule_sets,
+            default_resolver,
         })
     }
 
@@ -440,12 +412,48 @@ impl Router {
         &self.default_outbound
     }
 
+    /// 为某个出站构造域名解析器（出站自带 `domain_resolver` 优先）。
+    pub fn resolver_for(&self, outbound: &Outbound) -> Resolver {
+        let server = outbound
+            .domain_resolver()
+            .map(str::to_string)
+            .or_else(|| self.default_resolver.clone());
+        self.dns.resolver_with(server)
+    }
+
+    /// 入站 IP → fake-ip/reverse_mapping 反查，必要时把 destination 换成域名。
+    pub fn translate_destination(&self, meta: &mut ConnMeta) {
+        let Endpoint::Ip(address) = meta.destination.clone() else {
+            return;
+        };
+        if let Some(domain) = self.dns.fakeip_domain(address.ip()) {
+            log::debug(&format!(
+                "found fakeip domain: {domain} ({}:{})",
+                address.ip(),
+                address.port()
+            ));
+            meta.origin_destination = Some(address);
+            meta.destination = Endpoint::Domain(domain.clone(), address.port());
+            meta.sniffed_domain = Some(domain);
+            return;
+        }
+        if meta.sniffed_domain.is_none() {
+            if let Some(domain) = self.dns.reverse_lookup(address.ip()) {
+                log::debug(&format!(
+                    "found reserve mapped domain: {domain} ({})",
+                    address.ip()
+                ));
+                meta.sniffed_domain = Some(domain);
+            }
+        }
+    }
+
     /// 依次匹配路由规则，返回决策。
     ///
-    /// `sniff` 动作在 M2 只表示「继续匹配」；M4 会在匹配过程中真正执行嗅探。
+    /// `sniff` 动作在 M3 只表示「继续匹配」；M4 会在匹配过程中真正执行嗅探。
     pub fn decide(&self, meta: &ConnMeta) -> RouteDecision {
         for rule in &self.rules {
-            if !rule.matches(meta) {
+            if !rule.matches(meta, &self.rule_sets) {
                 continue;
             }
             match &rule.action {
@@ -473,7 +481,7 @@ impl Router {
                 }
                 CompiledAction::Sniff => {
                     log::debug(&format!(
-                        "route rule[{}] -> sniff (skipped in M2)",
+                        "route rule[{}] -> sniff (skipped in M3)",
                         rule.index
                     ));
                     continue;
@@ -490,7 +498,14 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
-    fn config_json() -> serde_json::Value {
+    fn router(config_json: serde_json::Value) -> Router {
+        let config: Config = serde_json::from_value(config_json).unwrap();
+        let rule_sets = Arc::new(RuleSetStore::default());
+        let dns = Arc::new(DnsService::new(&config.dns, &config.route, rule_sets.clone()).unwrap());
+        Router::new(&config, dns, rule_sets).unwrap()
+    }
+
+    fn base_config() -> serde_json::Value {
         serde_json::json!({
             "inbounds": [
                 {"type": "tproxy", "tag": "tproxy-in", "listen_port": 7893},
@@ -520,6 +535,7 @@ mod tests {
             inbound_type: "tproxy".to_string(),
             source: "192.168.1.60:12345".parse().unwrap(),
             destination: dest.parse().map(Endpoint::Ip).unwrap(),
+            origin_destination: None,
             network,
             sniffed_domain: None,
             sniffed_protocol: None,
@@ -528,18 +544,15 @@ mod tests {
 
     #[test]
     fn hijack_dns_matches_inbound() {
-        let config: Config = serde_json::from_value(config_json()).unwrap();
-        let router = Router::new(&config).unwrap();
+        let router = router(base_config());
         let decision = router.decide(&meta("dns-in", "8.8.8.8:53", Network::Udp));
         assert!(matches!(decision, RouteDecision::HijackDns));
     }
 
     #[test]
     fn default_route_applies_to_tproxy() {
-        let config: Config = serde_json::from_value(config_json()).unwrap();
-        let router = Router::new(&config).unwrap();
-        let decision = router.decide(&meta("tproxy-in", "1.1.1.1:443", Network::Tcp));
-        match decision {
+        let router = router(base_config());
+        match router.decide(&meta("tproxy-in", "1.1.1.1:443", Network::Tcp)) {
             RouteDecision::Route(outbound) => assert_eq!(outbound.tag(), "DIRECT"),
             _ => panic!("expected route decision"),
         }
@@ -547,8 +560,7 @@ mod tests {
 
     #[test]
     fn domain_rule_matches_sniffed_domain() {
-        let config: Config = serde_json::from_value(config_json()).unwrap();
-        let router = Router::new(&config).unwrap();
+        let router = router(base_config());
         let mut meta = meta("tproxy-in", "1.1.1.1:443", Network::Tcp);
         meta.sniffed_domain = Some("www.example.com".to_string());
         match router.decide(&meta) {
@@ -558,24 +570,12 @@ mod tests {
     }
 
     #[test]
-    fn selector_resolves_first_available_member() {
-        let config: Config = serde_json::from_value(config_json()).unwrap();
-        let router = Router::new(&config).unwrap();
-        let decision = router.decide(&meta("dns-in-other", "1.1.1.1:443", Network::Tcp));
-        match decision {
-            RouteDecision::Route(outbound) => assert_eq!(outbound.tag(), "DIRECT"),
-            _ => panic!("expected route decision"),
-        }
-    }
-
-    #[test]
     fn ip_cidr_rule_matches() {
-        let mut value = config_json();
-        value["route"]["rules"] = serde_json::json!([
+        let mut config = base_config();
+        config["route"]["rules"] = serde_json::json!([
             {"ip_cidr": ["10.0.0.0/8"], "outbound": "REJECT"}
         ]);
-        let config: Config = serde_json::from_value(value).unwrap();
-        let router = Router::new(&config).unwrap();
+        let router = router(config);
         match router.decide(&meta("tproxy-in", "10.1.2.3:80", Network::Tcp)) {
             RouteDecision::Route(outbound) => assert_eq!(outbound.tag(), "REJECT"),
             _ => panic!("expected route decision"),
@@ -587,13 +587,36 @@ mod tests {
     }
 
     #[test]
-    fn cidr_parsing() {
-        let cidr = Cidr::parse("192.168.0.0/16").unwrap();
-        assert!(cidr.contains("192.168.1.60".parse().unwrap()));
-        assert!(!cidr.contains("192.169.1.60".parse().unwrap()));
-        assert!(Cidr::parse("10.0.0.1")
-            .unwrap()
-            .contains("10.0.0.1".parse().unwrap()));
-        assert!(Cidr::parse("bad").is_err());
+    fn fakeip_destination_is_translated_to_domain() {
+        let mut config = base_config();
+        config["dns"] = serde_json::json!({
+            "servers": [
+                {"tag": "fake", "type": "fakeip", "inet4_range": "28.0.0.0/8"},
+                {"tag": "direct", "type": "udp", "server": "223.5.5.5", "server_port": 53}
+            ],
+            "rules": [{"query_type": ["A"], "server": "fake"}],
+            "final": "direct",
+            "strategy": "ipv4_only"
+        });
+        let router = router(config);
+        // 先通过 DNS 查询分配 fake IP
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let payload = crate::dns::wire::build_query(1, "google.com", crate::dns::wire::TYPE_A);
+            let response = router
+                .dns()
+                .handle_query(&payload, &DnsQueryContext::default())
+                .await;
+            let addresses = crate::dns::wire::extract_addresses(&response);
+            assert_eq!(addresses.len(), 1);
+            let fake = addresses[0].0;
+            let mut meta = meta("tproxy-in", &format!("{fake}:443"), Network::Tcp);
+            router.translate_destination(&mut meta);
+            assert_eq!(
+                meta.destination,
+                Endpoint::Domain("google.com".to_string(), 443)
+            );
+            assert!(meta.origin_destination.is_some());
+        });
     }
 }

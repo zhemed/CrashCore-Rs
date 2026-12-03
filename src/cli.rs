@@ -47,6 +47,16 @@ pub fn run(args: Vec<String>) -> i32 {
             return 1;
         }
     };
+    // sing-box 的 `-D` 语义：切换工作目录（相对路径基准、规则集路径）。
+    if let Some(directory) = options.directory.as_deref() {
+        if let Err(err) = std::env::set_current_dir(directory) {
+            eprintln!(
+                "error: change working directory to \"{}\": {err}",
+                directory.display()
+            );
+            return 1;
+        }
+    }
     match options.command.as_deref() {
         None | Some("help") => {
             print!("{HELP_TEXT}");

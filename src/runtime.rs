@@ -5,9 +5,11 @@ use std::sync::Arc;
 use anyhow::{bail, Result};
 
 use crate::config;
+use crate::dns::DnsService;
 use crate::inbound;
 use crate::log;
 use crate::router::Router;
+use crate::ruleset::RuleSetStore;
 use crate::validate;
 use crate::{KERNEL_VERSION, VERSION};
 
@@ -20,7 +22,13 @@ pub struct App {
 impl App {
     pub fn build(config: config::Config) -> Result<Self> {
         validate::validate(&config)?;
-        let router = Arc::new(Router::new(&config)?);
+        let rule_sets = Arc::new(RuleSetStore::load(&config.route)?);
+        let dns = Arc::new(DnsService::new(
+            &config.dns,
+            &config.route,
+            rule_sets.clone(),
+        )?);
+        let router = Arc::new(Router::new(&config, dns, rule_sets)?);
         Ok(Self {
             router,
             config,

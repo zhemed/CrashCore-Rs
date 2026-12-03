@@ -443,6 +443,7 @@ pub struct DnsServer {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct DnsRule {
+    pub action: String,
     pub server: String,
     pub domain: ListOrString,
     pub domain_suffix: ListOrString,
@@ -453,8 +454,10 @@ pub struct DnsRule {
     pub strategy: String,
     pub rewrite_ttl: Option<u32>,
     pub ip_accept_any: bool,
+    pub ip_cidr: ListOrString,
     pub inbound: ListOrString,
     pub client_subnet: String,
+    pub disable_cache: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }

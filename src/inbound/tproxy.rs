@@ -74,17 +74,20 @@ async fn serve_tcp(router: Arc<Router>, tag: String, listener: tokio::net::TcpLi
                 let Ok(destination) = stream.local_addr() else {
                     continue;
                 };
-                let meta = ConnMeta {
+                let mut meta = ConnMeta {
                     inbound: tag.clone(),
                     inbound_type: "tproxy".to_string(),
                     source: peer,
                     destination: Endpoint::Ip(destination),
+                    origin_destination: None,
                     network: Network::Tcp,
                     sniffed_domain: None,
                     sniffed_protocol: None,
                 };
+                router.translate_destination(&mut meta);
                 log::info(&format!(
-                    "inbound connection from {peer} to {destination} using inbound[{tag}] (tproxy)"
+                    "inbound connection from {peer} to {} using inbound[{tag}] (tproxy)",
+                    meta.destination
                 ));
                 tokio::spawn(handler::handle_tcp(router.clone(), meta, stream));
             }
@@ -132,20 +135,23 @@ async fn serve_udp(router: Arc<Router>, tag: String, socket: OrigDstSocket, udp_
             continue;
         }
 
-        // 新流：先路由。
-        let meta = ConnMeta {
+        // 新流：先做 fake-ip / reverse_mapping 反查，再路由。
+        let mut meta = ConnMeta {
             inbound: tag.clone(),
             inbound_type: "tproxy".to_string(),
             source,
             destination: Endpoint::Ip(original),
+            origin_destination: None,
             network: Network::Udp,
             sniffed_domain: None,
             sniffed_protocol: None,
         };
+        router.translate_destination(&mut meta);
         match router.decide(&meta) {
             RouteDecision::HijackDns => {
                 let router = router.clone();
                 let payload = payload.clone();
+                let ctx = meta.dns_context();
                 tokio::spawn(async move {
                     let writer = match make_writeback(original, source) {
                         Ok(writer) => writer,
@@ -156,7 +162,7 @@ async fn serve_udp(router: Arc<Router>, tag: String, socket: OrigDstSocket, udp_
                             return;
                         }
                     };
-                    let response = router.dns().handle_query(&payload).await;
+                    let response = router.dns().handle_query(&payload, &ctx).await;
                     if !response.is_empty() {
                         let _ = writer.write_back(&response).await;
                     }
@@ -177,7 +183,11 @@ async fn serve_udp(router: Arc<Router>, tag: String, socket: OrigDstSocket, udp_
                         continue;
                     }
                 };
-                let session = match outbound.open_udp(&meta.destination, writer).await {
+                let resolver = router.resolver_for(&outbound);
+                let session = match outbound
+                    .open_udp(&meta.destination, writer, &resolver)
+                    .await
+                {
                     Ok(Some(session)) => session,
                     Ok(None) => {
                         log::debug(&format!(

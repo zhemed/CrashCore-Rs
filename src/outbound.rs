@@ -3,6 +3,8 @@
 //! 内核只需要处理「一个 TCP 连接 / 一个 UDP 流」的转发，因此出站抽象保持很小：
 //! - `dial_tcp`：建立到目标的 TCP 连接；
 //! - `open_udp`：建立到目标的 UDP 会话，回包交给调用方给的写回器。
+//!
+//! 目标是域名时（SOCKS 入站 / fakeip 反查出来的域名）通过 DNS 引擎解析成真实 IP。
 
 use std::io;
 use std::net::SocketAddr;
@@ -12,6 +14,7 @@ use anyhow::{bail, Context, Result};
 use tokio::net::{TcpStream, UdpSocket};
 
 use crate::config;
+use crate::dns::Resolver;
 use crate::log;
 use crate::net;
 
@@ -34,18 +37,25 @@ impl Endpoint {
         matches!(self, Endpoint::Ip(_))
     }
 
-    pub async fn resolve_ip(&self) -> Result<SocketAddr> {
+    pub fn domain(&self) -> Option<&str> {
+        match self {
+            Endpoint::Domain(host, _) => Some(host.as_str()),
+            Endpoint::Ip(_) => None,
+        }
+    }
+
+    /// 解析成可连接的 IP 地址（IPv4-only 内核优先取 IPv4）。
+    pub async fn resolve_ip(&self, resolver: &Resolver) -> Result<SocketAddr> {
         match self {
             Endpoint::Ip(addr) => Ok(*addr),
             Endpoint::Domain(host, port) => {
-                // M2 兜底：用系统解析器（managed 配置里 SOCKS 入站很少直接给域名；
-                // M3 接入 DNS 引擎后改为走内核自己的 DNS 解析）。
-                let mut addresses = tokio::net::lookup_host((host.as_str(), *port))
-                    .await
-                    .with_context(|| format!("resolve domain {host}"))?;
-                addresses
-                    .next()
-                    .with_context(|| format!("no address found for {host}"))
+                let addresses = resolver.resolve(host).await?;
+                let address = addresses
+                    .iter()
+                    .find(|address| address.is_ipv4())
+                    .or_else(|| addresses.first())
+                    .with_context(|| format!("no address found for {host}"))?;
+                Ok(SocketAddr::new(*address, *port))
             }
         }
     }
@@ -112,6 +122,7 @@ pub enum Outbound {
     Direct {
         tag: String,
         mark: u32,
+        domain_resolver: Option<String>,
     },
     Block {
         tag: String,
@@ -132,17 +143,27 @@ impl Outbound {
         }
     }
 
+    /// 出站自带的域名解析器（`domain_resolver` 字段）。
+    pub fn domain_resolver(&self) -> Option<&str> {
+        match self {
+            Outbound::Direct {
+                domain_resolver, ..
+            } => domain_resolver.as_deref(),
+            _ => None,
+        }
+    }
+
     pub fn is_block(&self) -> bool {
         matches!(self, Outbound::Block { .. })
     }
 
     /// 建 TCP 连接。
-    pub async fn dial_tcp(&self, dest: &Endpoint) -> Result<TcpStream> {
+    pub async fn dial_tcp(&self, dest: &Endpoint, resolver: &Resolver) -> Result<TcpStream> {
         match self {
-            Outbound::Direct { mark, tag } => {
-                let addr = dest.resolve_ip().await?;
-                log::debug(&format!("outbound[{tag}] dial tcp {addr} (mark={mark})"));
-                net::dial_tcp(addr, *mark).await
+            Outbound::Direct { mark, tag, .. } => {
+                let address = dest.resolve_ip(resolver).await?;
+                log::debug(&format!("outbound[{tag}] dial tcp {address} (mark={mark})"));
+                net::dial_tcp(address, *mark).await
             }
             Outbound::Block { tag } => {
                 bail!("rejected by outbound[{tag}]")
@@ -160,12 +181,15 @@ impl Outbound {
         &self,
         dest: &Endpoint,
         writer: Arc<UdpReturn>,
+        resolver: &Resolver,
     ) -> Result<Option<UdpSession>> {
         match self {
-            Outbound::Direct { mark, tag } => {
-                let addr = dest.resolve_ip().await?;
-                log::debug(&format!("outbound[{tag}] udp flow to {addr} (mark={mark})"));
-                let socket = Arc::new(net::dial_udp(addr, *mark).await?);
+            Outbound::Direct { mark, tag, .. } => {
+                let address = dest.resolve_ip(resolver).await?;
+                log::debug(&format!(
+                    "outbound[{tag}] udp flow to {address} (mark={mark})"
+                ));
+                let socket = Arc::new(net::dial_udp(address, *mark).await?);
                 let receiver = socket.clone();
                 let (close_tx, mut close_rx) = tokio::sync::oneshot::channel();
                 tokio::spawn(async move {

@@ -1,0 +1,814 @@
+//! DNS 子系统：规则选择上游、fakeip、hosts、缓存、reverse_mapping。
+
+pub mod fakeip;
+pub mod hosts;
+pub mod rules;
+pub mod wire;
+
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context, Result};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+use crate::config;
+use crate::log;
+use crate::net;
+use crate::ruleset::RuleSetStore;
+
+use self::fakeip::FakeIpStore;
+use self::hosts::HostsTable;
+use self::rules::{DnsAction, DnsRule, Strategy};
+use self::wire::{
+    AnswerRecord, DEFAULT_TTL, RCODE_NXDOMAIN, RCODE_REFUSED, RCODE_SERVFAIL, RCODE_SUCCESS,
+    TYPE_A, TYPE_AAAA,
+};
+
+const DNS_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_DNS_MESSAGE: usize = 65535;
+const DEFAULT_CACHE_CAPACITY: usize = 1024;
+
+/// 一次 DNS 查询的上下文（规则匹配用）。
+#[derive(Debug, Clone, Default)]
+pub struct DnsQueryContext {
+    pub inbound: String,
+    pub source: Option<SocketAddr>,
+}
+
+enum Transport {
+    Udp {
+        tag: String,
+        address: SocketAddr,
+        mark: u32,
+    },
+    FakeIp {
+        tag: String,
+    },
+    Hosts {
+        tag: String,
+        table: HostsTable,
+    },
+}
+
+impl Transport {
+    fn tag(&self) -> &str {
+        match self {
+            Transport::Udp { tag, .. } => tag,
+            Transport::FakeIp { tag } => tag,
+            Transport::Hosts { tag, .. } => tag,
+        }
+    }
+
+    fn is_fakeip(&self) -> bool {
+        matches!(self, Transport::FakeIp { .. })
+    }
+
+    fn is_udp(&self) -> bool {
+        matches!(self, Transport::Udp { .. })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct CacheKey {
+    domain: String,
+    qtype: u16,
+    qclass: u16,
+    transport: Option<String>,
+}
+
+struct CacheEntry {
+    response: Vec<u8>,
+    expires: Instant,
+}
+
+struct DnsCache {
+    capacity: usize,
+    independent: bool,
+    entries: HashMap<CacheKey, CacheEntry>,
+}
+
+impl DnsCache {
+    fn new(capacity: usize, independent: bool) -> Self {
+        Self {
+            capacity: capacity.max(16),
+            independent,
+            entries: HashMap::new(),
+        }
+    }
+
+    fn get(&mut self, key: &CacheKey) -> Option<Vec<u8>> {
+        let expired = match self.entries.get(key) {
+            Some(entry) if entry.expires > Instant::now() => return Some(entry.response.clone()),
+            Some(_) => true,
+            None => false,
+        };
+        if expired {
+            self.entries.remove(key);
+        }
+        None
+    }
+
+    fn put(&mut self, key: CacheKey, response: Vec<u8>, ttl: u32) {
+        if ttl == 0 {
+            return;
+        }
+        if self.entries.len() >= self.capacity {
+            let now = Instant::now();
+            self.entries.retain(|_, entry| entry.expires > now);
+            if self.entries.len() >= self.capacity {
+                if let Some(oldest) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.expires)
+                    .map(|(key, _)| key.clone())
+                {
+                    self.entries.remove(&oldest);
+                }
+            }
+        }
+        self.entries.insert(
+            key,
+            CacheEntry {
+                response,
+                expires: Instant::now() + Duration::from_secs(ttl as u64),
+            },
+        );
+    }
+}
+
+/// resolver 句柄：出站解析域名用。
+#[derive(Clone)]
+pub struct Resolver {
+    dns: Arc<DnsService>,
+    server: Option<String>,
+}
+
+impl Resolver {
+    pub fn new(dns: Arc<DnsService>, server: Option<String>) -> Self {
+        Self { dns, server }
+    }
+
+    pub async fn resolve(&self, domain: &str) -> Result<Vec<IpAddr>> {
+        self.dns.resolve(domain, self.server.as_deref()).await
+    }
+
+    pub async fn resolve_one(&self, domain: &str) -> Result<SocketAddr> {
+        let addresses = self.resolve(domain).await?;
+        let Some(address) = addresses.first() else {
+            bail!("no address found for {domain}");
+        };
+        // 端口由调用方决定，这里返回占位端口。
+        Ok(SocketAddr::new(*address, 0))
+    }
+}
+
+#[derive(Default)]
+struct QueryOptions {
+    strategy: Strategy,
+    rewrite_ttl: Option<u32>,
+    disable_cache: bool,
+}
+
+pub struct DnsService {
+    transports: HashMap<String, Transport>,
+    rules: Vec<DnsRule>,
+    default_server: Option<String>,
+    default_strategy: Strategy,
+    resolver_server: Option<String>,
+    rule_sets: Arc<RuleSetStore>,
+    cache: Mutex<DnsCache>,
+    reverse: Mutex<HashMap<IpAddr, (String, Instant)>>,
+    fakeips: Mutex<HashMap<String, FakeIpStore>>,
+    reverse_mapping_enabled: bool,
+    query_id: AtomicU16,
+}
+
+impl DnsService {
+    pub fn new(
+        dns: &config::DnsOptions,
+        route: &config::RouteOptions,
+        rule_sets: Arc<RuleSetStore>,
+    ) -> Result<Self> {
+        let mut transports = HashMap::new();
+        let mut fakeips = HashMap::new();
+        for server in &dns.servers {
+            if server.tag.is_empty() {
+                bail!("dns server tag is required");
+            }
+            let transport = match server.kind.as_str() {
+                "udp" => {
+                    let address: IpAddr = server.server.parse().with_context(|| {
+                        format!(
+                            "dns server \"{}\" server \"{}\" must be an IP address",
+                            server.tag, server.server
+                        )
+                    })?;
+                    let mark = if server.routing_mark != 0 {
+                        server.routing_mark
+                    } else {
+                        route.default_mark
+                    };
+                    Transport::Udp {
+                        tag: server.tag.clone(),
+                        address: SocketAddr::new(address, server.server_port),
+                        mark,
+                    }
+                }
+                "hosts" => Transport::Hosts {
+                    tag: server.tag.clone(),
+                    table: HostsTable::new(&server.path.0, &server.predefined),
+                },
+                "fakeip" => {
+                    let range = if server.inet4_range.is_empty() {
+                        "28.0.0.0/8"
+                    } else {
+                        server.inet4_range.as_str()
+                    };
+                    let store = FakeIpStore::from_cidr(range).with_context(|| {
+                        format!("dns server \"{}\" invalid inet4_range", server.tag)
+                    })?;
+                    fakeips.insert(server.tag.clone(), store);
+                    Transport::FakeIp {
+                        tag: server.tag.clone(),
+                    }
+                }
+                other => bail!(
+                    "dns server \"{}\" type \"{other}\" is not supported by this kernel (DNS runs over udp only)",
+                    server.tag
+                ),
+            };
+            if transports.insert(server.tag.clone(), transport).is_some() {
+                bail!("duplicate dns server tag \"{}\"", server.tag);
+            }
+        }
+
+        let rules = rules::compile_all(&dns.rules, &rule_sets)?;
+        let default_server = if dns.dns_final.is_empty() {
+            None
+        } else {
+            Some(dns.dns_final.clone())
+        };
+        if let Some(server) = &default_server {
+            if !transports.contains_key(server) {
+                bail!("dns final references unknown server \"{server}\"");
+            }
+        }
+        let cache_capacity = if dns.cache_capacity > 0 {
+            dns.cache_capacity as usize
+        } else {
+            DEFAULT_CACHE_CAPACITY
+        };
+        let resolver_server = if route.default_domain_resolver.is_empty() {
+            None
+        } else {
+            Some(route.default_domain_resolver.clone())
+        };
+        if let Some(server) = &resolver_server {
+            if !transports.contains_key(server) {
+                bail!("route default_domain_resolver references unknown dns server \"{server}\"");
+            }
+        }
+
+        log::debug(&format!(
+            "dns: {} server(s), {} rule(s), fakeip={:?}, independent_cache={}, reverse_mapping={}",
+            transports.len(),
+            rules.len(),
+            fakeips.keys().collect::<Vec<_>>(),
+            dns.independent_cache,
+            dns.reverse_mapping
+        ));
+
+        Ok(Self {
+            transports,
+            rules,
+            default_server,
+            default_strategy: Strategy::parse(&dns.strategy)?,
+            resolver_server,
+            rule_sets,
+            cache: Mutex::new(DnsCache::new(cache_capacity, dns.independent_cache)),
+            reverse: Mutex::new(HashMap::new()),
+            fakeips: Mutex::new(fakeips),
+            reverse_mapping_enabled: dns.reverse_mapping,
+            query_id: AtomicU16::new(0x1000),
+        })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.transports.is_empty()
+    }
+
+    /// fakeip 反查：地址 → 域名。
+    pub fn fakeip_domain(&self, address: IpAddr) -> Option<String> {
+        let IpAddr::V4(address) = address else {
+            return None;
+        };
+        let stores = self.fakeips.lock().ok()?;
+        for store in stores.values() {
+            if store.contains(address) {
+                if let Some(domain) = store.lookup(address) {
+                    return Some(domain);
+                }
+            }
+        }
+        None
+    }
+
+    /// reverse_mapping 反查（真实 IP → 域名）。
+    pub fn reverse_lookup(&self, address: IpAddr) -> Option<String> {
+        let mut reverse = self.reverse.lock().ok()?;
+        let entry = reverse.get(&address)?;
+        if entry.1 <= Instant::now() {
+            reverse.remove(&address);
+            return None;
+        }
+        Some(entry.0.clone())
+    }
+
+    /// 处理一条 UDP DNS 查询。
+    pub async fn handle_query(&self, payload: &[u8], ctx: &DnsQueryContext) -> Vec<u8> {
+        let query = match wire::parse_query(payload) {
+            Ok(query) => query,
+            Err(err) => {
+                log::debug(&format!("dns: bad query: {err}"));
+                return Vec::new();
+            }
+        };
+        let domain = query.domain();
+        let qtype = query.question.qtype;
+        let qclass = query.question.qclass;
+
+        let mut rule_index = 0usize;
+        loop {
+            let mut options = QueryOptions {
+                strategy: self.default_strategy,
+                rewrite_ttl: None,
+                disable_cache: false,
+            };
+            // 1. 依次匹配规则，直到命中路由/拒绝动作。
+            let mut cursor = rule_index;
+            let mut selection: Option<(String, Option<usize>)> = None;
+            let mut rejected = false;
+            while cursor < self.rules.len() {
+                let rule = &self.rules[cursor];
+                if rule.address_limited() && !is_address_query(qtype) {
+                    cursor += 1;
+                    continue;
+                }
+                if !rule.matches(&domain, qtype, &ctx.inbound, &self.rule_sets) {
+                    cursor += 1;
+                    continue;
+                }
+                match &rule.action {
+                    DnsAction::Server(server) => {
+                        selection = Some((server.clone(), Some(cursor)));
+                        break;
+                    }
+                    DnsAction::Reject => {
+                        rejected = true;
+                        break;
+                    }
+                    DnsAction::RouteOptions {
+                        strategy,
+                        rewrite_ttl,
+                        disable_cache,
+                    } => {
+                        if let Some(strategy) = strategy {
+                            options.strategy = *strategy;
+                        }
+                        if rewrite_ttl.is_some() {
+                            options.rewrite_ttl = *rewrite_ttl;
+                        }
+                        options.disable_cache |= *disable_cache;
+                        cursor += 1;
+                    }
+                }
+            }
+            if rejected {
+                log::debug(&format!("dns: {domain} rejected by rule[{rule_index}]"));
+                return wire::error_response(&query, RCODE_REFUSED);
+            }
+            let (server_tag, rule_index_used) = match selection {
+                Some(selection) => selection,
+                None => match &self.default_server {
+                    Some(server) => (server.clone(), None),
+                    None => {
+                        log::error(&format!("dns: no server available for {domain}"));
+                        return wire::error_response(&query, RCODE_SERVFAIL);
+                    }
+                },
+            };
+            let next_start = match rule_index_used {
+                Some(index) => index + 1,
+                None => self.rules.len(),
+            };
+            let Some(transport) = self.transports.get(&server_tag) else {
+                log::error(&format!(
+                    "dns: rule selected unknown server \"{server_tag}\" for {domain}"
+                ));
+                rule_index = next_start;
+                if rule_index >= self.rules.len() {
+                    return wire::error_response(&query, RCODE_SERVFAIL);
+                }
+                continue;
+            };
+
+            // 2. 策略提前返回（ipv4_only 下 AAAA 直接空响应）。
+            if (qtype == TYPE_AAAA && options.strategy == Strategy::IPv4Only)
+                || (qtype == TYPE_A && options.strategy == Strategy::UnsupportedIPv6)
+            {
+                return wire::empty_response(&query);
+            }
+
+            // 3. 缓存。
+            let cache_key = CacheKey {
+                domain: domain.clone(),
+                qtype,
+                qclass,
+                transport: if self.cache_independent() {
+                    Some(transport.tag().to_string())
+                } else {
+                    None
+                },
+            };
+            if !options.disable_cache && !transport.is_fakeip() {
+                if let Some(mut response) = self
+                    .cache
+                    .lock()
+                    .ok()
+                    .and_then(|mut cache| cache.get(&cache_key))
+                {
+                    wire::set_id(&mut response, query.id);
+                    log::debug(&format!(
+                        "dns: cached {domain} type={qtype} server={}",
+                        transport.tag()
+                    ));
+                    return response;
+                }
+            }
+
+            // 4. 交换。
+            let (mut response, ttl, addresses) = match self
+                .exchange(transport, &query, payload, &options, &domain)
+                .await
+            {
+                Ok(result) => result,
+                Err(err) => {
+                    log::error(&format!(
+                        "dns: exchange {domain} via {} failed: {err:#}",
+                        transport.tag()
+                    ));
+                    return wire::error_response(&query, RCODE_SERVFAIL);
+                }
+            };
+            wire::set_id(&mut response, query.id);
+
+            // 5. 地址限制检查（ip_accept_any / ip_cidr / 规则集 IP 规则）。
+            if let Some(index) = rule_index_used {
+                let rule = &self.rules[index];
+                let address_ips: Vec<IpAddr> =
+                    addresses.iter().map(|(address, _)| *address).collect();
+                if rule.address_limited()
+                    && !rule.address_limit_matches(&domain, &address_ips, &self.rule_sets)
+                {
+                    log::debug(&format!(
+                        "dns: response for {domain} from {} rejected by rule[{index}] address limit",
+                        transport.tag()
+                    ));
+                    rule_index = next_start;
+                    if rule_index >= self.rules.len() {
+                        return wire::error_response(&query, RCODE_SERVFAIL);
+                    }
+                    continue;
+                }
+            }
+
+            // 6. reverse_mapping。
+            if self.reverse_mapping_enabled && !transport.is_fakeip() && ttl > 0 {
+                if let Ok(mut reverse) = self.reverse.lock() {
+                    let expires = Instant::now() + Duration::from_secs(ttl as u64);
+                    for (address, owner) in &addresses {
+                        reverse.insert(*address, (owner.clone(), expires));
+                    }
+                    if reverse.len() > 4096 {
+                        let now = Instant::now();
+                        reverse.retain(|_, (_, expires)| *expires > now);
+                    }
+                }
+            }
+
+            // 7. 写缓存。
+            if !options.disable_cache && !transport.is_fakeip() {
+                let rcode = wire::response_rcode(&response);
+                if rcode == RCODE_SUCCESS || rcode == RCODE_NXDOMAIN {
+                    if let Ok(mut cache) = self.cache.lock() {
+                        cache.put(cache_key, response.clone(), ttl);
+                    }
+                }
+            }
+
+            log::debug(&format!(
+                "dns: {domain} type={qtype} -> {} rcode={} ttl={ttl}",
+                transport.tag(),
+                wire::response_rcode(&response)
+            ));
+            return response;
+        }
+    }
+
+    fn cache_independent(&self) -> bool {
+        self.cache
+            .lock()
+            .map(|cache| cache.independent)
+            .unwrap_or(false)
+    }
+
+    /// 处理一条 DNS-over-TCP 连接（长度前缀分帧）。
+    pub async fn handle_tcp_connection(
+        &self,
+        mut conn: TcpStream,
+        ctx: &DnsQueryContext,
+    ) -> std::io::Result<()> {
+        let mut length_buffer = [0u8; 2];
+        loop {
+            if conn.read_exact(&mut length_buffer).await.is_err() {
+                return Ok(());
+            }
+            let length = u16::from_be_bytes(length_buffer) as usize;
+            if length == 0 || length > MAX_DNS_MESSAGE {
+                return Ok(());
+            }
+            let mut payload = vec![0u8; length];
+            conn.read_exact(&mut payload).await?;
+            let response = self.handle_query(&payload, ctx).await;
+            if response.is_empty() {
+                return Ok(());
+            }
+            conn.write_all(&(response.len() as u16).to_be_bytes())
+                .await?;
+            conn.write_all(&response).await?;
+            conn.flush().await?;
+        }
+    }
+
+    async fn exchange(
+        &self,
+        transport: &Transport,
+        query: &wire::Query,
+        payload: &[u8],
+        options: &QueryOptions,
+        domain: &str,
+    ) -> Result<(Vec<u8>, u32, Vec<(IpAddr, String)>)> {
+        match transport {
+            Transport::Udp { address, mark, tag } => {
+                log::debug(&format!(
+                    "dns: query {domain} via udp://{address} (tag={tag})"
+                ));
+                let socket = net::dial_udp(*address, *mark).await?;
+                socket.send(payload).await?;
+                let mut buffer = vec![0u8; MAX_DNS_MESSAGE];
+                let started = Instant::now();
+                let mut response = loop {
+                    let remaining = DNS_TIMEOUT.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        bail!("dns upstream timeout");
+                    }
+                    let n = tokio::time::timeout(remaining, socket.recv(&mut buffer))
+                        .await
+                        .map_err(|_| anyhow::anyhow!("dns upstream timeout"))??;
+                    if n < 12 {
+                        continue;
+                    }
+                    if buffer[0..2] == payload[0..2] {
+                        buffer.truncate(n);
+                        break buffer;
+                    }
+                };
+                let mut parsed =
+                    wire::ParsedResponse::new(&mut response).context("parse dns response")?;
+                let ttl = parsed.apply_ttl(options.rewrite_ttl);
+                let addresses = parsed.addresses();
+                Ok((response, ttl, addresses))
+            }
+            Transport::FakeIp { tag } => {
+                log::debug(&format!("dns: fakeip {domain} (tag={tag})"));
+                let address = {
+                    let mut stores = self
+                        .fakeips
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!("fakeip lock"))?;
+                    let store = stores
+                        .get_mut(tag)
+                        .ok_or_else(|| anyhow::anyhow!("fakeip store \"{tag}\" missing"))?;
+                    store.create(domain)
+                };
+                let answers = if query.question.qtype == TYPE_A {
+                    vec![AnswerRecord::a(&query.question.name, address, DEFAULT_TTL)]
+                } else {
+                    Vec::new()
+                };
+                let response = wire::build_response(query, RCODE_SUCCESS, &answers);
+                Ok((response, DEFAULT_TTL, Vec::new()))
+            }
+            Transport::Hosts { tag, table } => {
+                log::debug(&format!("dns: hosts {domain} (tag={tag})"));
+                match table.lookup(domain) {
+                    Some(addresses) => {
+                        let mut answers = Vec::new();
+                        let mut answer_addresses = Vec::new();
+                        for address in addresses {
+                            match (address, query.question.qtype) {
+                                (IpAddr::V4(address), TYPE_A) => {
+                                    answers.push(AnswerRecord::a(
+                                        &query.question.name,
+                                        *address,
+                                        DEFAULT_TTL,
+                                    ));
+                                    answer_addresses
+                                        .push((IpAddr::V4(*address), domain.to_string()));
+                                }
+                                (IpAddr::V6(address), TYPE_AAAA) => {
+                                    answers.push(AnswerRecord::aaaa(
+                                        &query.question.name,
+                                        *address,
+                                        DEFAULT_TTL,
+                                    ));
+                                    answer_addresses
+                                        .push((IpAddr::V6(*address), domain.to_string()));
+                                }
+                                _ => {}
+                            }
+                        }
+                        if answers.is_empty() {
+                            let response = wire::build_response(query, RCODE_NXDOMAIN, &[]);
+                            return Ok((response, 0, Vec::new()));
+                        }
+                        let response = wire::build_response(query, RCODE_SUCCESS, &answers);
+                        Ok((response, DEFAULT_TTL, answer_addresses))
+                    }
+                    None => {
+                        let response = wire::build_response(query, RCODE_NXDOMAIN, &[]);
+                        Ok((response, 0, Vec::new()))
+                    }
+                }
+            }
+        }
+    }
+
+    /// 解析域名到真实 IP（出站建连用）。只使用普通 UDP 上游，跳过 fakeip/hosts。
+    pub async fn resolve(&self, domain: &str, server_tag: Option<&str>) -> Result<Vec<IpAddr>> {
+        let preferred = server_tag
+            .map(str::to_string)
+            .or_else(|| self.resolver_server.clone())
+            .or_else(|| self.default_server.clone());
+        let transport = preferred
+            .as_deref()
+            .and_then(|tag| self.transports.get(tag))
+            .filter(|transport| transport.is_udp())
+            .or_else(|| {
+                self.transports
+                    .values()
+                    .find(|transport| transport.is_udp())
+            })
+            .ok_or_else(|| anyhow::anyhow!("no udp dns server available to resolve {domain}"))?;
+        let id = self.query_id.fetch_add(1, Ordering::Relaxed);
+        let query_payload = wire::build_query(id, domain, TYPE_A);
+        let query = wire::parse_query(&query_payload)?;
+        let options = QueryOptions {
+            strategy: Strategy::IPv4Only,
+            rewrite_ttl: None,
+            disable_cache: false,
+        };
+        let (mut response, _ttl, addresses) = self
+            .exchange(transport, &query, &query_payload, &options, domain)
+            .await?;
+        wire::set_id(&mut response, id);
+        let mut result: Vec<IpAddr> = addresses
+            .into_iter()
+            .map(|(address, _)| address)
+            .filter(|address| address.is_ipv4())
+            .collect();
+        result.dedup();
+        if result.is_empty() {
+            log::debug(&format!(
+                "dns: resolve {domain} via {} returned no IPv4 address",
+                transport.tag()
+            ));
+        }
+        Ok(result)
+    }
+
+    /// 给 Router 用的 resolver 工厂（默认域名解析器）。
+    pub fn default_resolver(self: &Arc<Self>) -> Resolver {
+        Resolver::new(self.clone(), self.resolver_server.clone())
+    }
+
+    pub fn resolver_with(self: &Arc<Self>, server: Option<String>) -> Resolver {
+        Resolver::new(self.clone(), server)
+    }
+}
+
+fn is_address_query(qtype: u16) -> bool {
+    qtype == TYPE_A || qtype == TYPE_AAAA
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn make_service(dns_json: serde_json::Value, route_json: serde_json::Value) -> Arc<DnsService> {
+        let dns: config::DnsOptions = serde_json::from_value(dns_json).unwrap();
+        let route: config::RouteOptions = serde_json::from_value(route_json).unwrap();
+        Arc::new(DnsService::new(&dns, &route, Arc::new(RuleSetStore::default())).unwrap())
+    }
+
+    #[tokio::test]
+    async fn fakeip_rule_answers_with_synthetic_address() {
+        let dns = make_service(
+            serde_json::json!({
+                "servers": [
+                    {"tag": "fake", "type": "fakeip", "inet4_range": "28.0.0.0/8"},
+                    {"tag": "direct", "type": "udp", "server": "223.5.5.5", "server_port": 53}
+                ],
+                "rules": [{"query_type": ["A"], "server": "fake"}],
+                "final": "direct",
+                "strategy": "ipv4_only"
+            }),
+            serde_json::json!({}),
+        );
+        let payload = wire::build_query(7, "google.com", TYPE_A);
+        let response = dns
+            .handle_query(&payload, &DnsQueryContext::default())
+            .await;
+        let addresses = wire::extract_addresses(&response);
+        assert_eq!(addresses.len(), 1);
+        assert_eq!(addresses[0].0, IpAddr::V4(Ipv4Addr::new(28, 0, 0, 2)));
+        assert_eq!(
+            dns.fakeip_domain(addresses[0].0).as_deref(),
+            Some("google.com")
+        );
+        assert_eq!(wire::response_rcode(&response), RCODE_SUCCESS);
+    }
+
+    #[tokio::test]
+    async fn ipv4_only_returns_empty_for_aaaa() {
+        let dns = make_service(
+            serde_json::json!({
+                "servers": [{"tag": "direct", "type": "udp", "server": "223.5.5.5", "server_port": 53}],
+                "final": "direct",
+                "strategy": "ipv4_only"
+            }),
+            serde_json::json!({}),
+        );
+        let payload = wire::build_query(9, "example.com", TYPE_AAAA);
+        let response = dns
+            .handle_query(&payload, &DnsQueryContext::default())
+            .await;
+        assert_eq!(wire::response_rcode(&response), RCODE_SUCCESS);
+        assert_eq!(wire::answer_count(&response), 0);
+    }
+
+    #[tokio::test]
+    async fn hosts_answers_and_unknown_goes_nxdomain() {
+        let mut predefined = serde_json::Map::new();
+        predefined.insert(
+            "time.android.com".to_string(),
+            serde_json::json!("203.107.6.88"),
+        );
+        let dns = make_service(
+            serde_json::json!({
+                "servers": [
+                    {"tag": "hosts", "type": "hosts", "predefined": predefined},
+                    {"tag": "fake", "type": "fakeip", "inet4_range": "28.0.0.0/8"}
+                ],
+                "rules": [
+                    {"ip_accept_any": true, "server": "hosts"},
+                    {"query_type": ["A"], "server": "fake"}
+                ],
+                "final": "fake",
+                "strategy": "ipv4_only"
+            }),
+            serde_json::json!({}),
+        );
+        let payload = wire::build_query(11, "time.android.com", TYPE_A);
+        let response = dns
+            .handle_query(&payload, &DnsQueryContext::default())
+            .await;
+        let addresses = wire::extract_addresses(&response);
+        assert_eq!(addresses.len(), 1);
+        assert_eq!(addresses[0].0, IpAddr::V4(Ipv4Addr::new(203, 107, 6, 88)));
+
+        // 未知域名：hosts 返回 NXDOMAIN，因 ip_accept_any 限制换下一条 fakeip 规则。
+        let payload = wire::build_query(12, "unknown.example", TYPE_A);
+        let response = dns
+            .handle_query(&payload, &DnsQueryContext::default())
+            .await;
+        let addresses = wire::extract_addresses(&response);
+        assert_eq!(addresses.len(), 1);
+        assert!(addresses[0].0.to_string().starts_with("28."));
+    }
+}

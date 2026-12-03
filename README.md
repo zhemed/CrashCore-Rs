@@ -12,7 +12,7 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 |---|---|
 | 入站 | `tproxy`（TCP + UDP，IPv4，原始目的地址 / `SO_MARK` / UDP 透明写回）、`direct`（DNS 劫持口，TCP+UDP）、`mixed`（SOCKS5 CONNECT，可选用户名密码） |
 | 出站 | `hysteria2`（M5：QUIC/h3 鉴权/TLS/TCP 流转发/UDP datagram/Brutal/salamander/端口跳跃）、`direct`、`block`、`selector` |
-| DNS | UDP 上游、`fakeip`、`hosts`、`domain`/`domain_suffix`/`domain_regex`、本地 `.srs` 规则集、`reverse_mapping` |
+| DNS | UDP 上游、`fakeip`（分配/反查/TTL 改写）、`hosts`（path + predefined）、`domain`/`domain_suffix`/`domain_keyword`/`domain_regex`、本地 `.srs` 规则集、`ip_accept_any` 地址限制、缓存（`independent_cache`/TTL）、`reverse_mapping`、IPv4-only 策略 |
 | 路由 | `hijack-dns`、`sniff`、`route`/`reject` 动作、`final`（CN 分流由 iptables ipset 负责，内核不参与） |
 | 平台 | IPv4-only、musl 静态、aarch64（iKuai） |
 
@@ -24,14 +24,19 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 |---|---|---|
 | M1 | CLI（`-h`/`version`/`format`/`check`/`run`）、多文件配置合并、日志、校验 | ✅ 完成 |
 | M2 | TProxy TCP + UDP（`IP_TRANSPARENT`/`IP_RECVORIGDSTADDR`/cmsg/透明写回）、`SO_MARK`、DNS 劫持口、SOCKS5 CONNECT、路由与 direct/block/selector 出站 | ✅ 完成 |
-| M3 | DNS 引擎（fakeip / hosts / 域名规则 / `.srs` / reverse_mapping / 缓存） | 🚧 下一步 |
-| M4 | sniff（TLS SNI / HTTP Host） | ⬜ |
+| M3 | DNS 引擎：fakeip / hosts / 域名规则 / 本地 `.srs`（含 succinct-set 域名匹配器）/ 缓存 / reverse_mapping / 策略 | ✅ 完成 |
+| M4 | sniff（TLS SNI / HTTP Host） | 🚧 下一步 |
 | M5 | hysteria2（QUIC + h3 鉴权 → UDP → Brutal/混淆/端口跳跃） | ⬜ |
 | M6 | 路由器真机联调、性能与内存 | ⬜ |
 
-M2 已在本地 netns（`tools/test-tproxy.sh`，9 项全过）与 iKuai arm64 真机上验证：
-TCP / UDP 透明转发、TCP + UDP DNS 劫持、SOCKS5 认证、block 出站均正常，
-arm64 静态产物 1.8 MB（Go 版 61.6 MB）。
+M2/M3 已在本地 netns（`tools/test-tproxy.sh` 9 项、`tools/test-dns.sh` 12 项全过）与 iKuai arm64 真机验证：
+
+- M2：TCP / UDP 透明转发、TCP + UDP DNS 劫持、SOCKS5 认证、block 出站；
+- M3：真实 `cn.srs` 规则集分流（baidu.com → dns_direct 真实 IP，zrco.cc → fakeip 28.0.0.x）、
+  hosts、域名后缀/正则规则、ipv4_only（AAAA 空响应）、缓存、reverse_mapping；
+  真机 LAN 客户端（192.168.1.2）连 fake IP → 内核反查域名 → DNS 解析 → 外网源站，TCP/UDP 均打通。
+
+arm64 静态产物 1.9 MB（Go 版 61.6 MB）。
 
 ## 构建（本地编译，不使用 GitHub CI）
 
@@ -63,6 +68,10 @@ cargo test
 # TProxy 端到端测试：自动建 netns + iptables TPROXY，
 # 覆盖 TCP / UDP / DNS 劫持(TCP+UDP) / SOCKS5 / block 出站
 tools/test-tproxy.sh
+
+# DNS 引擎端到端测试：fakeip / hosts / 域名规则 / .srs / ipv4_only /
+# 缓存 / reverse_mapping / fakeip TCP+UDP 建连
+tools/test-dns.sh
 ```
 
 端到端测试拓扑：
@@ -100,21 +109,31 @@ src/net/mod.rs             底层 socket：TProxy / cmsg 原始目的地址 / SO
 src/inbound/tproxy.rs      tproxy 入站（TCP + UDP 流表）
 src/inbound/direct.rs      direct 入站（DNS 劫持口）
 src/inbound/mixed.rs       mixed 入站（SOCKS5 CONNECT）
-src/dns.rs                 DNS 转发（M2 最小闭环，M3 扩展 fakeip 等）
+src/dns/mod.rs             DNS 服务：规则选择上游、fakeip、hosts、缓存、reverse_mapping
+src/dns/wire.rs            DNS 报文编解码 / TTL 处理
+src/dns/rules.rs           DNS 规则编译与匹配（含 ip_accept_any 地址限制）
+src/dns/fakeip.rs          fake-ip 地址池
+src/dns/hosts.rs           hosts 文件与 predefined 表
+src/srs.rs                 sing-box 二进制规则集（.srs）解析，含 succinct-set 域名匹配器
+src/ruleset.rs             本地规则集加载与共享
+src/cidr.rs                IP CIDR 匹配
 tools/build.sh             本地交叉编译
 tools/pack.sh              运行包打包
 tools/test-tproxy.sh       netns 端到端测试
 docs/scope.md              功能清单、难度评估、里程碑
 ```
 
-## 已知边界（M2 阶段）
+## 已知边界（M3 阶段）
 
 - IPv4-only；IPv6 监听/策略直接报错（管理器侧需同步改 `listen: 0.0.0.0`）。
 - UDP TProxy 暂不处理 IP 分片（IPv4 大包分片）；QUIC/游戏等正常大小的 UDP 包不受影响。
 - `sniff` 动作目前只表示「继续匹配」，M4 才真正解析 TLS SNI / HTTP Host。
 - hysteria2 出站是占位实现：配置能加载，路由到它会返回明确错误，M5 落地。
+- DNS 上游只支持 `udp`（生产管理器会改成 udp；DoH/DoT 不做）；fakeip 只有 IPv4 段
+  （`inet6_range` 忽略，AAAA 查询在 `ipv4_only` 下返回空响应）。
 - 远程 `rule_set`（remote + url）不支持，需管理器改为本地 `.srs`。
-- DNS 阶段 M2 只支持 UDP 上游直通（选第一个 `type: udp` 服务器）；M3 补齐规则/fakeip/hosts。
+- `.srs` 只解析规则集里的域名/IP/端口类条件；AdGuard 规则项、逻辑规则、网卡地址项会报错。
+- 域名解析（出站建连用）只走普通 UDP 上游，不支持 `detour` 经代理查询。
 
 ## 许可证
 

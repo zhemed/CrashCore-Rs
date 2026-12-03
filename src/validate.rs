@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 
 use crate::config::Config;
 
@@ -233,9 +233,9 @@ fn validate_route(config: &Config, outbound_tags: &HashSet<String>) -> Result<()
                         set.path
                     );
                 }
-                if set.format != "binary" && set.format != "source" {
+                if set.format != "binary" {
                     bail!(
-                        "rule_set \"{}\" format \"{}\" is not supported",
+                        "rule_set \"{}\" format \"{}\" is not supported (only local binary .srs)",
                         set.tag,
                         set.format
                     );
@@ -318,11 +318,34 @@ fn validate_dns(config: &Config) -> Result<()> {
         }
     }
     for (index, rule) in config.dns.rules.iter().enumerate() {
-        if !rule.server.is_empty() && !kinds_by_tag.contains_key(rule.server.as_str()) {
-            bail!(
-                "dns rule[{index}] references unknown server \"{}\"",
-                rule.server
-            );
+        match rule.action.as_str() {
+            "" | "route" => {
+                if rule.server.is_empty() {
+                    bail!("dns rule[{index}] action route requires server");
+                }
+                if !kinds_by_tag.contains_key(rule.server.as_str()) {
+                    bail!(
+                        "dns rule[{index}] references unknown server \"{}\"",
+                        rule.server
+                    );
+                }
+            }
+            "reject" => {}
+            "route-options" => match rule.strategy.as_str() {
+                "" | "prefer_ipv4" | "ipv4_only" => {}
+                other => {
+                    bail!("dns rule[{index}] strategy \"{other}\" is not supported (IPv4-only)")
+                }
+            },
+            other => bail!("dns rule[{index}] action \"{other}\" is not supported"),
+        }
+        for cidr in &rule.ip_cidr.0 {
+            crate::cidr::Cidr::parse(cidr)
+                .with_context(|| format!("dns rule[{index}] invalid ip_cidr \"{cidr}\""))?;
+        }
+        for query_type in &rule.query_type.0 {
+            crate::dns::rules::parse_query_type(query_type)
+                .with_context(|| format!("dns rule[{index}] invalid query_type"))?;
         }
         for tag in &rule.rule_set.0 {
             if !config.route.rule_set.iter().any(|set| &set.tag == tag) {
