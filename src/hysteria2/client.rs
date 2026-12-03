@@ -7,8 +7,10 @@
 //!    读 TCP 响应帧后进入双向数据转发；
 //! 4. UDP 走 QUIC datagram（M5 阶段 2）。
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -17,9 +19,10 @@ use crate::config;
 use crate::dns::Resolver;
 use crate::log;
 use crate::net;
-use crate::outbound::Endpoint;
+use crate::outbound::{Endpoint, UdpReturn};
 
-use super::protocol;
+use super::packet::{self, UdpDefragger};
+use super::protocol::{self, UdpMessage};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -112,7 +115,17 @@ pub struct Hysteria2Connection {
     /// 必须持有：最后一个 SendRequest drop 时 h3 会关闭整条 QUIC 连接。
     _keepalive: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
     _driver: tokio::task::JoinHandle<()>,
-    pub udp_enabled: bool,
+    /// UDP 会话表：sessionID → 数据上报通道。
+    udp_sessions: Arc<Mutex<HashMap<u32, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>>,
+    next_session_id: Arc<AtomicU32>,
+    udp_datagram_size: Option<usize>,
+    _datagram_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Hysteria2Connection {
+    pub fn udp_enabled(&self) -> bool {
+        self.udp_datagram_size.is_some()
+    }
 }
 
 impl Hysteria2Connection {
@@ -238,12 +251,35 @@ impl Hysteria2Client {
             "hysteria2: authenticated (udp_enabled={}, server_rx={})",
             authenticated.udp_enabled, authenticated.receive_bps
         ));
+        let udp_datagram_size = if authenticated.udp_enabled {
+            connection.max_datagram_size()
+        } else {
+            None
+        };
+        let udp_sessions = Arc::new(Mutex::new(HashMap::new()));
+        let udp_defragger = Arc::new(Mutex::new(UdpDefragger::new()));
+        let datagram_task = if udp_datagram_size.is_some() {
+            let connection = connection.clone();
+            let sessions = udp_sessions.clone();
+            let defragger = udp_defragger.clone();
+            Some(tokio::spawn(async move {
+                datagram_loop(connection, sessions, defragger).await;
+            }))
+        } else {
+            None
+        };
+        log::debug(&format!(
+            "hysteria2: udp datagram size={udp_datagram_size:?}"
+        ));
         Ok(Arc::new(Hysteria2Connection {
             _endpoint: endpoint,
             connection,
             _keepalive: authenticated.keepalive,
             _driver: authenticated.driver,
-            udp_enabled: authenticated.udp_enabled,
+            udp_sessions,
+            next_session_id: Arc::new(AtomicU32::new(0)),
+            udp_datagram_size,
+            _datagram_task: datagram_task,
         }))
     }
 
@@ -346,6 +382,130 @@ struct AuthResult {
     receive_bps: u64,
     keepalive: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
     driver: tokio::task::JoinHandle<()>,
+}
+
+impl Hysteria2Client {
+    /// 打开一条 hysteria2 UDP 会话。
+    pub async fn open_udp(
+        &self,
+        destination: &Endpoint,
+        writer: Arc<UdpReturn>,
+        resolver: &Resolver,
+    ) -> Result<Hysteria2UdpSession> {
+        let connection = self.connection(resolver).await?;
+        let Some(datagram_size) = connection.udp_datagram_size else {
+            bail!("hysteria2: UDP is disabled by server");
+        };
+        let session_id = connection.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        connection
+            .udp_sessions
+            .lock()
+            .expect("hysteria2 udp session table poisoned")
+            .insert(session_id, sender.clone());
+        tokio::spawn(async move {
+            while let Some(payload) = receiver.recv().await {
+                if let Err(err) = writer.write_back(&payload).await {
+                    log::debug(&format!("hysteria2: udp write back failed: {err}"));
+                    break;
+                }
+            }
+        });
+        log::debug(&format!(
+            "hysteria2: udp session {session_id} opened to {destination}"
+        ));
+        Ok(Hysteria2UdpSession {
+            connection,
+            session_id,
+            destination: protocol::format_endpoint(destination),
+            packet_id: AtomicU16::new(0),
+            max_datagram_size: datagram_size,
+        })
+    }
+}
+
+/// 接收 QUIC datagram 并按 session 分发（分片先重组）。
+async fn datagram_loop(
+    connection: quinn::Connection,
+    sessions: Arc<Mutex<HashMap<u32, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>>,
+    defragger: Arc<Mutex<UdpDefragger>>,
+) {
+    loop {
+        let data = match connection.read_datagram().await {
+            Ok(data) => data,
+            Err(err) => {
+                log::debug(&format!("hysteria2: datagram loop closed: {err}"));
+                return;
+            }
+        };
+        let Some(message) = UdpMessage::parse(&data) else {
+            continue;
+        };
+        let complete = match defragger.lock() {
+            Ok(mut defragger) => defragger.feed(message),
+            Err(_) => None,
+        };
+        let Some(message) = complete else {
+            continue;
+        };
+        let sender = sessions
+            .lock()
+            .expect("hysteria2 udp session table poisoned")
+            .get(&message.session_id)
+            .cloned();
+        if let Some(sender) = sender {
+            let _ = sender.send(message.data);
+        }
+    }
+}
+
+/// 一条 hysteria2 UDP 会话：每个 tproxy UDP 流一个 sessionID。
+pub struct Hysteria2UdpSession {
+    connection: Arc<Hysteria2Connection>,
+    session_id: u32,
+    destination: String,
+    packet_id: AtomicU16,
+    max_datagram_size: usize,
+}
+
+impl Hysteria2UdpSession {
+    pub async fn send(&self, payload: &[u8]) -> std::io::Result<()> {
+        if payload.len() > packet::MAX_DATAGRAM_DATA {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "hysteria2 udp payload exceeds max size",
+            ));
+        }
+        let packet_id = self.packet_id.fetch_add(1, Ordering::Relaxed) % u16::MAX;
+        let message = UdpMessage {
+            session_id: self.session_id,
+            packet_id,
+            fragment_id: 0,
+            fragment_count: 1,
+            address: self.destination.clone(),
+            data: payload.to_vec(),
+        };
+        let fragments = packet::fragment_message(&message, self.max_datagram_size);
+        for fragment in fragments {
+            self.connection
+                .connection
+                .send_datagram(bytes::Bytes::from(fragment.serialize()))
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Hysteria2UdpSession {
+    fn drop(&mut self) {
+        if let Ok(mut sessions) = self.connection.udp_sessions.lock() {
+            sessions.remove(&self.session_id);
+        }
+        log::debug(&format!(
+            "hysteria2: udp session {} closed",
+            self.session_id
+        ));
+    }
 }
 
 /// 通过 hysteria2 隧道转发的一条 TCP 连接（QUIC 双向流）。

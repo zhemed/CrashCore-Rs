@@ -171,16 +171,23 @@ impl tokio::io::AsyncWrite for OutboundStream {
     }
 }
 
-/// 一个到目标的 UDP 会话（direct 出站 = 一个 connected socket）。
-pub struct UdpSession {
-    socket: Arc<UdpSocket>,
-    /// drop 时通知收包任务退出。
-    _closer: Option<tokio::sync::oneshot::Sender<()>>,
+/// 一个到目标的 UDP 会话。
+pub enum UdpSession {
+    /// direct 出站 = 一个 connected socket + 收包任务。
+    Direct {
+        socket: Arc<UdpSocket>,
+        /// drop 时通知收包任务退出。
+        _closer: Option<tokio::sync::oneshot::Sender<()>>,
+    },
+    Hysteria2(crate::hysteria2::Hysteria2UdpSession),
 }
 
 impl UdpSession {
     pub async fn send(&self, payload: &[u8]) -> io::Result<()> {
-        self.socket.send(payload).await.map(|_| ())
+        match self {
+            UdpSession::Direct { socket, .. } => socket.send(payload).await.map(|_| ()),
+            UdpSession::Hysteria2(session) => session.send(payload).await,
+        }
     }
 }
 
@@ -285,7 +292,7 @@ impl Outbound {
                         }
                     }
                 });
-                Ok(Some(UdpSession {
+                Ok(Some(UdpSession::Direct {
                     socket,
                     _closer: Some(close_tx),
                 }))
@@ -294,8 +301,12 @@ impl Outbound {
                 log::debug(&format!("outbound[{tag}] drops udp flow to {dest}"));
                 Ok(None)
             }
-            Outbound::Hysteria2 { tag, .. } => {
-                bail!("outbound[{tag}] hysteria2 UDP is not implemented yet (M5 stage 2)")
+            Outbound::Hysteria2 { client, tag } => {
+                let session = client
+                    .open_udp(dest, writer.clone(), resolver)
+                    .await
+                    .with_context(|| format!("outbound[{tag}] hysteria2 udp"))?;
+                Ok(Some(UdpSession::Hysteria2(session)))
             }
         }
     }

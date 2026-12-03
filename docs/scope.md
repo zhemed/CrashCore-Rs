@@ -32,7 +32,7 @@
 
 ## 1.5 已确认决策（2026-12-04，覆盖 §1 的分档）
 
-> **进度（2026-12-04）**：M1~M4 与 M5 阶段 1（hysteria2：QUIC+h3 鉴权+TLS+TCP 流转发，已在 iKuai 真机用生产 VPS 节点验证）已完成；下一步 M5 阶段 2/3（UDP datagram / Brutal / salamander；端口跳跃按用户决定不做）。里程碑状态见 CrashCore-Rs/README.md。
+> **进度（2026-12-04）**：M1~M4 与 M5 阶段 1/2（hysteria2：QUIC+h3 鉴权+TLS+TCP 流转发+UDP datagram 分片重组，已在 iKuai 真机用生产 VPS 节点验证）已完成；下一步 M5 阶段 3（Brutal / salamander / 0-RTT；端口跳跃按用户决定不做）。里程碑状态见 CrashCore-Rs/README.md。
 
 
 用户决定：**TProxy 全功能 + hysteria2 全功能，其它一律不管。** 档位不再是 L0/L1/L2，按下表执行；§2~§9 里标 L2 / 砍 的项全部不做（除非与这两项直接相关）。§12 的勾选表作废。

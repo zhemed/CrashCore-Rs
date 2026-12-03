@@ -7,7 +7,8 @@
 //! 端口跳跃（server_ports）按用户决定不做。
 
 pub mod client;
+pub mod packet;
 pub mod protocol;
 pub mod tls;
 
-pub use client::{Hysteria2Client, Hysteria2Options, Hysteria2Stream};
+pub use client::{Hysteria2Client, Hysteria2Options, Hysteria2Stream, Hysteria2UdpSession};

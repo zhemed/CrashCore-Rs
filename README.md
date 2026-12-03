@@ -11,7 +11,7 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 | 模块 | 实现 |
 |---|---|
 | 入站 | `tproxy`（TCP + UDP，IPv4，原始目的地址 / `SO_MARK` / UDP 透明写回）、`direct`（DNS 劫持口，TCP+UDP）、`mixed`（SOCKS5 CONNECT，可选用户名密码） |
-| 出站 | `hysteria2`（QUIC + h3 鉴权 + TLS + TCP 流转发已完成；UDP datagram / Brutal / salamander 进行中，端口跳跃不做）、`direct`、`block`、`selector` |
+| 出站 | `hysteria2`（QUIC + h3 鉴权 + TLS + TCP 流转发 + UDP datagram 含分片/重组已完成；Brutal/salamander 进行中，端口跳跃不做）、`direct`、`block`、`selector` |
 | DNS | UDP 上游、`fakeip`（分配/反查/TTL 改写）、`hosts`（path + predefined）、`domain`/`domain_suffix`/`domain_keyword`/`domain_regex`、本地 `.srs` 规则集、`ip_accept_any` 地址限制、缓存（`independent_cache`/TTL）、`reverse_mapping`、IPv4-only 策略 |
 | 路由 | `hijack-dns`、`sniff`（TLS SNI / HTTP Host，嗅探字节回填）、`route`/`reject` 动作、`final`（CN 分流由 iptables ipset 负责，内核不参与） |
 | 平台 | IPv4-only、musl 静态、aarch64（iKuai） |
@@ -27,7 +27,8 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 | M3 | DNS 引擎：fakeip / hosts / 域名规则 / 本地 `.srs`（含 succinct-set 域名匹配器）/ 缓存 / reverse_mapping / 策略 | ✅ 完成 |
 | M4 | sniff：TLS ClientHello SNI / HTTP Host，按规则位置嗅探、字节回填、protocol/domain 条件 | ✅ 完成 |
 | M5a | hysteria2 阶段 1：QUIC(quinn) + TLS(ALPN h3) + h3 鉴权 + TCP 流转发 | ✅ 完成 |
-| M5b | hysteria2 阶段 2/3：UDP datagram（会话/分片/重组）、Brutal、salamander 混淆 | 🚧 下一步 |
+| M5b | hysteria2 阶段 2：UDP datagram（会话 ID、分片/重组、多流并发） | ✅ 完成 |
+| M5c | hysteria2 阶段 3：Brutal 拥塞控制、salamander 混淆、0-RTT | 🚧 下一步 |
 | M6 | 路由器真机联调、性能与内存 | ⬜ |
 
 M2/M3 已在本地 netns（`tools/test-tproxy.sh` 9 项、`tools/test-dns.sh` 12 项全过）与 iKuai arm64 真机验证：
@@ -42,6 +43,9 @@ M2/M3 已在本地 netns（`tools/test-tproxy.sh` 9 项、`tools/test-dns.sh` 12
 - M5a：本地 sing-box 1.13.18 服务端（自签证书）上验证 QUIC 握手、h3 鉴权、TCP 流转发、
   1MB 数据 sha256 一致、20 并发连接；iKuai 真机上用生产 VPS 节点（zrco.cc:443）验证：
   经 Rust hy2 隧道访问外网出口 IP 为 VPS、1MB 数据完整、`insecure=false` 的 webpki 证书校验路径也通过。
+- M5b：UDP datagram 本地 8/8 通过（100B/1200B/3000B/4000B 回显、8 流并发）；iKuai 真机经生产
+  VPS 节点验证 UDP 100/1200/1400/3000/4000 字节回显全部一致（`1400B` 已超过 hysteria2 的
+  1197B 数据报 MTU，必然走分片/重组；VPS 日志按长度统计与发送完全一致）。
 
 arm64 静态产物 3.2 MB（Go 版 61.6 MB）。
 
@@ -83,6 +87,10 @@ tools/test-dns.sh
 # sniff 端到端测试：TLS SNI / HTTP Host / 域名与 protocol 规则 /
 # 非 TLS-HTTP 流量字节回填 / 分片 ClientHello
 tools/test-sniff.sh
+
+# hysteria2 端到端测试：本地起 sing-box 服务端（需 SB_BIN），
+# 覆盖 QUIC/h3 鉴权 / TCP 流 / UDP datagram 分片重组
+SB_BIN=/path/to/sing-box tools/test-hy2.sh
 ```
 
 端到端测试拓扑：
@@ -132,6 +140,7 @@ src/sniff.rs               流量嗅探：TLS ClientHello SNI / HTTP Host
 src/hysteria2/mod.rs       hysteria2 出站（M5）
 src/hysteria2/client.rs    QUIC 连接复用、h3 鉴权、TCP 流转发
 src/hysteria2/protocol.rs  hysteria2 线协议（varint/TCP 帧/认证头/UDP 帧）
+src/hysteria2/packet.rs    UDP 数据报分片与重组（10s 超时、防重放/重复片）
 src/hysteria2/tls.rs       rustls 配置（insecure / webpki roots / ALPN）
 tools/build.sh             本地交叉编译
 tools/pack.sh              运行包打包
@@ -147,8 +156,9 @@ docs/scope.md              功能清单、难度评估、里程碑
   这类流量按「嗅探不到域名」继续按后续规则/`final` 处理。
 - `mixed`（SOCKS5）入站不做 sniff：SOCKS 请求本身已带目标域名，生产配置下无影响。
 - 服务端先说话的端口（25/465/587/143/993/110/995）跳过嗅探。
-- hysteria2 目前只实现 TCP 流转发：UDP 流量路由到 hysteria2 会返回明确错误（M5 阶段 2 实现）；
-  Brutal 拥塞控制与 salamander 混淆未实现（阶段 3），端口跳跃按用户决定不做。
+- hysteria2 已实现 TCP + UDP（含 ≥1.2KB 数据报的分片/重组，QUIC 流量可正常通过）；
+  Brutal 拥塞控制、salamander 混淆、0-RTT 尚未实现（阶段 3），端口跳跃按用户决定不做。
+- UDP 单条数据报上限 4096 字节（与 hysteria2 协议一致）。
 - DNS 上游只支持 `udp`（生产管理器会改成 udp；DoH/DoT 不做）；fakeip 只有 IPv4 段
   （`inet6_range` 忽略，AAAA 查询在 `ipv4_only` 下返回空响应）。
 - 远程 `rule_set`（remote + url）不支持，需管理器改为本地 `.srs`。

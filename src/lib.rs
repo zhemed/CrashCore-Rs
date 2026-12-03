@@ -27,4 +27,4 @@ pub mod validate;
 pub const VERSION: &str = "1.13.18";
 
 /// Rust 内核自身版本。
-pub const KERNEL_VERSION: &str = "0.5.0";
+pub const KERNEL_VERSION: &str = "0.6.0";
