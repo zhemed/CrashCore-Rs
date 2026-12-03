@@ -1,0 +1,29 @@
+[package]
+name = "crashcore-rs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "CrashCore-Rs：sing-box 兼容内核的 Rust 重写（TProxy + hysteria2，iKuai arm64 / musl），供 ShellCrash-Rs 使用"
+license = "GPL-3.0-only"
+
+[[bin]]
+name = "crashcore"
+path = "src/main.rs"
+
+[lib]
+name = "crashcore"
+path = "src/lib.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time", "net", "io-util", "sync"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
