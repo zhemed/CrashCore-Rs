@@ -179,7 +179,7 @@ impl Hysteria2Client {
     }
 
     fn build_client_config(&self) -> Result<quinn::ClientConfig> {
-        let rustls_config = super::tls::build_client_config(
+        let rustls_config = crate::tls_client::build_client_config(
             &self.options.server_name,
             self.options.insecure,
             &self.options.alpn,

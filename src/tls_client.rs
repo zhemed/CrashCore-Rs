@@ -1,4 +1,4 @@
-//! hysteria2 的 TLS（rustls）配置：ALPN、insecure 校验、SNI。
+//! rustls 客户端配置：ALPN、insecure 校验、SNI（hysteria2 与 DNS over TLS/HTTPS 共用）。
 
 use std::sync::Arc;
 

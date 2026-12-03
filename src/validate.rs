@@ -11,7 +11,7 @@ use crate::config::Config;
 
 const SUPPORTED_INBOUNDS: &[&str] = &["tproxy", "direct", "mixed"];
 const SUPPORTED_OUTBOUNDS: &[&str] = &["hysteria2", "direct", "block", "selector"];
-const SUPPORTED_DNS_SERVERS: &[&str] = &["udp", "hosts", "fakeip"];
+const SUPPORTED_DNS_SERVERS: &[&str] = &["udp", "tcp", "tls", "https", "hosts", "fakeip"];
 
 pub fn validate(config: &Config) -> Result<()> {
     validate_log(config)?;
@@ -307,6 +307,14 @@ fn validate_dns(config: &Config) -> Result<()> {
                     );
                 }
             }
+            "tcp" | "tls" | "https" => {
+                if server.server.is_empty() {
+                    bail!("dns server \"{}\" server is required", server.tag);
+                }
+                if server.kind == "https" {
+                    // DoH 默认路径 /dns-query，path 可选。
+                }
+            }
             "fakeip" => {
                 if server.inet4_range.is_empty() {
                     bail!(
@@ -445,11 +453,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_https_dns_server() {
+    fn accepts_https_dns_server() {
         let mut config = minimal();
         config.dns.servers[0].kind = "https".to_string();
+        config.dns.servers[0].server = "583320.alidns.com".to_string();
+        config.dns.servers[0].server_port = 443;
+        validate(&config).unwrap();
+    }
+
+    #[test]
+    fn rejects_unsupported_dns_server() {
+        let mut config = minimal();
+        config.dns.servers[0].kind = "quic".to_string();
         let err = validate(&config).unwrap_err().to_string();
-        assert!(err.contains("udp only"), "{err}");
+        assert!(err.contains("not supported"), "{err}");
     }
 
     #[test]

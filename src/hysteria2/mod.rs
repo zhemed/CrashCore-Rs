@@ -9,6 +9,5 @@
 pub mod client;
 pub mod packet;
 pub mod protocol;
-pub mod tls;
 
 pub use client::{Hysteria2Client, Hysteria2Options, Hysteria2Stream, Hysteria2UdpSession};

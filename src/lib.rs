@@ -20,6 +20,7 @@ pub mod ruleset;
 pub mod runtime;
 pub mod sniff;
 pub mod srs;
+pub mod tls_client;
 pub mod validate;
 
 /// 兼容的 sing-box 版本（管理器 probe_version 读取这个值，必须与上游发行版一致，
@@ -27,4 +28,4 @@ pub mod validate;
 pub const VERSION: &str = "1.13.18";
 
 /// Rust 内核自身版本。
-pub const KERNEL_VERSION: &str = "0.6.0";
+pub const KERNEL_VERSION: &str = "0.7.0";

@@ -12,7 +12,7 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 |---|---|
 | 入站 | `tproxy`（TCP + UDP，IPv4，原始目的地址 / `SO_MARK` / UDP 透明写回）、`direct`（DNS 劫持口，TCP+UDP）、`mixed`（SOCKS5 CONNECT，可选用户名密码） |
 | 出站 | `hysteria2`（QUIC + h3 鉴权 + TLS + TCP 流转发 + UDP datagram 含分片/重组已完成；Brutal/salamander 进行中，端口跳跃不做）、`direct`、`block`、`selector` |
-| DNS | UDP 上游、`fakeip`（分配/反查/TTL 改写）、`hosts`（path + predefined）、`domain`/`domain_suffix`/`domain_keyword`/`domain_regex`、本地 `.srs` 规则集、`ip_accept_any` 地址限制、缓存（`independent_cache`/TTL）、`reverse_mapping`、IPv4-only 策略 |
+| DNS | UDP/TCP/**DoT/DoH** 上游、`fakeip`（分配/反查/TTL 改写）、`hosts`（path + predefined）、`domain`/`domain_suffix`/`domain_keyword`/`domain_regex`、本地 `.srs` 规则集、`ip_accept_any` 地址限制、缓存（`independent_cache`/TTL）、`reverse_mapping`、IPv4-only 策略 |
 | 路由 | `hijack-dns`、`sniff`（TLS SNI / HTTP Host，嗅探字节回填）、`route`/`reject` 动作、`final`（CN 分流由 iptables ipset 负责，内核不参与） |
 | 平台 | IPv4-only、musl 静态、aarch64（iKuai） |
 
@@ -28,8 +28,9 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 | M4 | sniff：TLS ClientHello SNI / HTTP Host，按规则位置嗅探、字节回填、protocol/domain 条件 | ✅ 完成 |
 | M5a | hysteria2 阶段 1：QUIC(quinn) + TLS(ALPN h3) + h3 鉴权 + TCP 流转发 | ✅ 完成 |
 | M5b | hysteria2 阶段 2：UDP datagram（会话 ID、分片/重组、多流并发） | ✅ 完成 |
-| M5c | hysteria2 阶段 3：Brutal 拥塞控制、salamander 混淆、0-RTT | 🚧 下一步 |
-| M6 | 路由器真机联调、性能与内存 | ⬜ |
+| M5c | hysteria2 阶段 3：Brutal/salamander/0-RTT | ⏭️ 裁剪（生产节点未启用；端口跳跃用户已确认不做） |
+| M6a | DNS 上游补齐 TCP/DoT/DoH（生产管理器实际用 DoH 的 alidns，行为等价必需） | ✅ 完成 |
+| M6b | 整机替换 Go 内核：管理器配置改动、真机切换、性能与内存对比 | 🚧 下一步 |
 
 M2/M3 已在本地 netns（`tools/test-tproxy.sh` 9 项、`tools/test-dns.sh` 12 项全过）与 iKuai arm64 真机验证：
 
@@ -46,6 +47,10 @@ M2/M3 已在本地 netns（`tools/test-tproxy.sh` 9 项、`tools/test-dns.sh` 12
 - M5b：UDP datagram 本地 8/8 通过（100B/1200B/3000B/4000B 回显、8 流并发）；iKuai 真机经生产
   VPS 节点验证 UDP 100/1200/1400/3000/4000 字节回显全部一致（`1400B` 已超过 hysteria2 的
   1197B 数据报 MTU，必然走分片/重组；VPS 日志按长度统计与发送完全一致）。
+- M6a：在 iKuai 上用**未修改的生产 DNS 配置**（`583320.alidns.com` DoH、fakeip、hosts、
+  本地 `cn.srs`、独立缓存、reverse_mapping）实测：baidu.com 走 DoH 返回真实 CN IP、
+  hosts 命中 203.107.6.88、google.com/apple.com 返回 fakeip 28.0.0.x、AAAA 空回答、
+  HTTPS 记录经 DoH 正常返回；DoH 的 TLS 证书用 webpki 根正规校验通过。
 
 arm64 静态产物 3.2 MB（Go 版 61.6 MB）。
 
@@ -130,6 +135,7 @@ src/inbound/direct.rs      direct 入站（DNS 劫持口）
 src/inbound/mixed.rs       mixed 入站（SOCKS5 CONNECT）
 src/dns/mod.rs             DNS 服务：规则选择上游、fakeip、hosts、缓存、reverse_mapping
 src/dns/wire.rs            DNS 报文编解码 / TTL 处理
+src/dns/upstream.rs         DoT/DoH/TCP 上游（TLS + HTTP/2 POST）
 src/dns/rules.rs           DNS 规则编译与匹配（含 ip_accept_any 地址限制）
 src/dns/fakeip.rs          fake-ip 地址池
 src/dns/hosts.rs           hosts 文件与 predefined 表
@@ -159,8 +165,8 @@ docs/scope.md              功能清单、难度评估、里程碑
 - hysteria2 已实现 TCP + UDP（含 ≥1.2KB 数据报的分片/重组，QUIC 流量可正常通过）；
   Brutal 拥塞控制、salamander 混淆、0-RTT 尚未实现（阶段 3），端口跳跃按用户决定不做。
 - UDP 单条数据报上限 4096 字节（与 hysteria2 协议一致）。
-- DNS 上游只支持 `udp`（生产管理器会改成 udp；DoH/DoT 不做）；fakeip 只有 IPv4 段
-  （`inet6_range` 忽略，AAAA 查询在 `ipv4_only` 下返回空响应）。
+- DNS 上游支持 `udp`/`tcp`/`tls`(DoT)/`https`(DoH)；DNS 服务器的 `detour`（经代理查询）
+  暂不支持，会记 warning 后直连查询；fakeip 只有 IPv4 段（`inet6_range` 忽略）。
 - 远程 `rule_set`（remote + url）不支持，需管理器改为本地 `.srs`。
 - `.srs` 只解析规则集里的域名/IP/端口类条件；AdGuard 规则项、逻辑规则、网卡地址项会报错。
 - 域名解析（出站建连用）只走普通 UDP 上游，不支持 `detour` 经代理查询。

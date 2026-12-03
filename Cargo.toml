@@ -1,6 +1,6 @@
 [package]
 name = "crashcore-rs"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 rust-version = "1.85"
 description = "CrashCore-Rs：sing-box 兼容内核的 Rust 重写（TProxy + hysteria2，iKuai arm64 / musl），供 ShellCrash-Rs 使用"
@@ -39,6 +39,8 @@ tokio = { version = "1", features = [
     "sync",
     "fs",
 ] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+h2 = "0.4"
 
 [profile.release]
 opt-level = "s"

@@ -3,6 +3,7 @@
 pub mod fakeip;
 pub mod hosts;
 pub mod rules;
+pub mod upstream;
 pub mod wire;
 
 use std::collections::HashMap;
@@ -38,10 +39,50 @@ pub struct DnsQueryContext {
     pub source: Option<SocketAddr>,
 }
 
+/// DNS 上游地址：直接 IP，或需要用 `domain_resolver` 解析的域名。
+#[derive(Debug, Clone)]
+enum DnsHost {
+    Ip(SocketAddr),
+    Name {
+        host: String,
+        port: u16,
+        resolver: Option<String>,
+    },
+}
+
+impl DnsHost {
+    fn port(&self) -> u16 {
+        match self {
+            DnsHost::Ip(address) => address.port(),
+            DnsHost::Name { port, .. } => *port,
+        }
+    }
+}
+
 enum Transport {
     Udp {
         tag: String,
         address: SocketAddr,
+        mark: u32,
+    },
+    Tcp {
+        tag: String,
+        host: DnsHost,
+        mark: u32,
+    },
+    Tls {
+        tag: String,
+        host: DnsHost,
+        server_name: String,
+        insecure: bool,
+        mark: u32,
+    },
+    Https {
+        tag: String,
+        host: DnsHost,
+        server_name: String,
+        insecure: bool,
+        path: String,
         mark: u32,
     },
     FakeIp {
@@ -57,6 +98,9 @@ impl Transport {
     fn tag(&self) -> &str {
         match self {
             Transport::Udp { tag, .. } => tag,
+            Transport::Tcp { tag, .. } => tag,
+            Transport::Tls { tag, .. } => tag,
+            Transport::Https { tag, .. } => tag,
             Transport::FakeIp { tag } => tag,
             Transport::Hosts { tag, .. } => tag,
         }
@@ -68,6 +112,33 @@ impl Transport {
 
     fn is_udp(&self) -> bool {
         matches!(self, Transport::Udp { .. })
+    }
+
+    fn display_address(&self) -> String {
+        match self {
+            Transport::Udp { address, .. } => address.to_string(),
+            Transport::Tcp { host, .. } => match host {
+                DnsHost::Ip(address) => format!("tcp://{address}"),
+                DnsHost::Name { host, port, .. } => format!("tcp://{host}:{port}"),
+            },
+            Transport::Tls {
+                host, server_name, ..
+            } => {
+                let port = host.port();
+                format!("tls://{server_name}:{port}")
+            }
+            Transport::Https {
+                host,
+                server_name,
+                path,
+                ..
+            } => {
+                let port = host.port();
+                format!("https://{server_name}:{port}{path}")
+            }
+            Transport::FakeIp { .. } => "fakeip".to_string(),
+            Transport::Hosts { .. } => "hosts".to_string(),
+        }
     }
 }
 
@@ -184,6 +255,8 @@ pub struct DnsService {
     fakeips: Mutex<HashMap<String, FakeIpStore>>,
     reverse_mapping_enabled: bool,
     query_id: AtomicU16,
+    /// DNS 上游域名解析缓存（DoT/DoH 的 server 主机名）。
+    server_addr_cache: Mutex<HashMap<String, SocketAddr>>,
 }
 
 impl DnsService {
@@ -198,6 +271,11 @@ impl DnsService {
             if server.tag.is_empty() {
                 bail!("dns server tag is required");
             }
+            let mark = if server.routing_mark != 0 {
+                server.routing_mark
+            } else {
+                route.default_mark
+            };
             let transport = match server.kind.as_str() {
                 "udp" => {
                     let address: IpAddr = server.server.parse().with_context(|| {
@@ -206,14 +284,46 @@ impl DnsService {
                             server.tag, server.server
                         )
                     })?;
-                    let mark = if server.routing_mark != 0 {
-                        server.routing_mark
-                    } else {
-                        route.default_mark
-                    };
                     Transport::Udp {
                         tag: server.tag.clone(),
                         address: SocketAddr::new(address, server.server_port),
+                        mark,
+                    }
+                }
+                "tcp" => Transport::Tcp {
+                    tag: server.tag.clone(),
+                    host: parse_dns_host(server, 53)?,
+                    mark,
+                },
+                "tls" => {
+                    let server_name = dns_server_name(server);
+                    Transport::Tls {
+                        tag: server.tag.clone(),
+                        host: parse_dns_host(server, 853)?,
+                        server_name,
+                        insecure: server.tls.insecure,
+                        mark,
+                    }
+                }
+                "https" => {
+                    let path = server
+                        .path
+                        .first()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| "/dns-query".to_string());
+                    let server_name = dns_server_name(server);
+                    if !server.detour.is_empty() {
+                        log::debug(&format!(
+                            "dns server \"{}\" detour \"{}\" is not supported, querying directly",
+                            server.tag, server.detour
+                        ));
+                    }
+                    Transport::Https {
+                        tag: server.tag.clone(),
+                        host: parse_dns_host(server, 443)?,
+                        server_name,
+                        insecure: server.tls.insecure,
+                        path,
                         mark,
                     }
                 }
@@ -236,7 +346,7 @@ impl DnsService {
                     }
                 }
                 other => bail!(
-                    "dns server \"{}\" type \"{other}\" is not supported by this kernel (DNS runs over udp only)",
+                    "dns server \"{}\" type \"{other}\" is not supported by this kernel",
                     server.tag
                 ),
             };
@@ -272,9 +382,14 @@ impl DnsService {
             }
         }
 
+        let transport_list: Vec<String> = transports
+            .values()
+            .map(|transport| format!("{}={}", transport.tag(), transport.display_address()))
+            .collect();
         log::debug(&format!(
-            "dns: {} server(s), {} rule(s), fakeip={:?}, independent_cache={}, reverse_mapping={}",
+            "dns: {} server(s) [{}], {} rule(s), fakeip={:?}, independent_cache={}, reverse_mapping={}",
             transports.len(),
+            transport_list.join(", "),
             rules.len(),
             fakeips.keys().collect::<Vec<_>>(),
             dns.independent_cache,
@@ -293,6 +408,7 @@ impl DnsService {
             fakeips: Mutex::new(fakeips),
             reverse_mapping_enabled: dns.reverse_mapping,
             query_id: AtomicU16::new(0x1000),
+            server_addr_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -556,6 +672,98 @@ impl DnsService {
         }
     }
 
+    /// 解析 DoT/DoH 上游的域名（用 `domain_resolver` 或默认解析器，走普通 UDP 上游）。
+    async fn resolve_dns_server(&self, host: &DnsHost) -> Result<SocketAddr> {
+        let DnsHost::Name {
+            host,
+            port,
+            resolver,
+        } = host
+        else {
+            return Ok(match host {
+                DnsHost::Ip(address) => *address,
+                DnsHost::Name { .. } => unreachable!(),
+            });
+        };
+        let cache_key = format!("{host}:{port}");
+        if let Some(address) = self
+            .server_addr_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&cache_key).copied())
+        {
+            return Ok(address);
+        }
+        let transport = resolver
+            .as_deref()
+            .and_then(|tag| self.transports.get(tag))
+            .filter(|transport| transport.is_udp())
+            .or_else(|| {
+                self.resolver_server
+                    .as_deref()
+                    .and_then(|tag| self.transports.get(tag))
+                    .filter(|transport| transport.is_udp())
+            })
+            .or_else(|| {
+                self.transports
+                    .values()
+                    .find(|transport| transport.is_udp())
+            })
+            .ok_or_else(|| anyhow::anyhow!("no udp dns server available to resolve {host}"))?;
+        let Transport::Udp { address, mark, .. } = transport else {
+            unreachable!("filtered to udp transport")
+        };
+        let id = self.query_id.fetch_add(1, Ordering::Relaxed);
+        let payload = wire::build_query(id, host, TYPE_A);
+        let response = self
+            .exchange_udp_raw(*address, *mark, &payload, host)
+            .await
+            .with_context(|| format!("resolve dns server host {host}"))?;
+        let addresses = wire::extract_addresses(&response);
+        let address = addresses
+            .iter()
+            .find(|(address, _)| address.is_ipv4())
+            .or_else(|| addresses.first())
+            .map(|(address, _)| *address)
+            .ok_or_else(|| anyhow::anyhow!("no address found for dns server host {host}"))?;
+        let address = SocketAddr::new(address, *port);
+        if let Ok(mut cache) = self.server_addr_cache.lock() {
+            cache.insert(cache_key, address);
+        }
+        log::debug(&format!("dns: resolved server host {host} -> {address}"));
+        Ok(address)
+    }
+
+    async fn exchange_udp_raw(
+        &self,
+        address: SocketAddr,
+        mark: u32,
+        payload: &[u8],
+        domain: &str,
+    ) -> Result<Vec<u8>> {
+        log::debug(&format!("dns: query {domain} via udp://{address}"));
+        let socket = net::dial_udp(address, mark).await?;
+        socket.send(payload).await?;
+        let mut buffer = vec![0u8; MAX_DNS_MESSAGE];
+        let started = Instant::now();
+        loop {
+            let remaining = DNS_TIMEOUT.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                bail!("dns upstream timeout");
+            }
+            let n = tokio::time::timeout(remaining, socket.recv(&mut buffer))
+                .await
+                .map_err(|_| anyhow::anyhow!("dns upstream timeout"))??;
+            if n < 12 {
+                continue;
+            }
+            if buffer[0..2] == payload[0..2] {
+                buffer.truncate(n);
+                return Ok(buffer);
+            }
+        }
+    }
+
     async fn exchange(
         &self,
         transport: &Transport,
@@ -569,26 +777,76 @@ impl DnsService {
                 log::debug(&format!(
                     "dns: query {domain} via udp://{address} (tag={tag})"
                 ));
-                let socket = net::dial_udp(*address, *mark).await?;
-                socket.send(payload).await?;
-                let mut buffer = vec![0u8; MAX_DNS_MESSAGE];
-                let started = Instant::now();
-                let mut response = loop {
-                    let remaining = DNS_TIMEOUT.saturating_sub(started.elapsed());
-                    if remaining.is_zero() {
-                        bail!("dns upstream timeout");
-                    }
-                    let n = tokio::time::timeout(remaining, socket.recv(&mut buffer))
-                        .await
-                        .map_err(|_| anyhow::anyhow!("dns upstream timeout"))??;
-                    if n < 12 {
-                        continue;
-                    }
-                    if buffer[0..2] == payload[0..2] {
-                        buffer.truncate(n);
-                        break buffer;
-                    }
-                };
+                let mut response = self
+                    .exchange_udp_raw(*address, *mark, payload, domain)
+                    .await?;
+                let mut parsed =
+                    wire::ParsedResponse::new(&mut response).context("parse dns response")?;
+                let ttl = parsed.apply_ttl(options.rewrite_ttl);
+                let addresses = parsed.addresses();
+                Ok((response, ttl, addresses))
+            }
+            Transport::Tcp { host, mark, tag } => {
+                let address = self.resolve_dns_server(host).await?;
+                log::debug(&format!(
+                    "dns: query {domain} via tcp://{address} (tag={tag})"
+                ));
+                let response = tokio::time::timeout(
+                    DNS_TIMEOUT,
+                    upstream::exchange_tcp(address, payload, *mark),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("dns tcp upstream timeout"))??;
+                let mut response = response;
+                let mut parsed =
+                    wire::ParsedResponse::new(&mut response).context("parse dns response")?;
+                let ttl = parsed.apply_ttl(options.rewrite_ttl);
+                let addresses = parsed.addresses();
+                Ok((response, ttl, addresses))
+            }
+            Transport::Tls {
+                host,
+                server_name,
+                insecure,
+                mark,
+                tag,
+            } => {
+                let address = self.resolve_dns_server(host).await?;
+                log::debug(&format!(
+                    "dns: query {domain} via tls://{server_name}@{address} (tag={tag})"
+                ));
+                let response = tokio::time::timeout(
+                    DNS_TIMEOUT,
+                    upstream::exchange_tls(address, server_name, *insecure, payload, *mark),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("dns tls upstream timeout"))??;
+                let mut response = response;
+                let mut parsed =
+                    wire::ParsedResponse::new(&mut response).context("parse dns response")?;
+                let ttl = parsed.apply_ttl(options.rewrite_ttl);
+                let addresses = parsed.addresses();
+                Ok((response, ttl, addresses))
+            }
+            Transport::Https {
+                host,
+                server_name,
+                insecure,
+                path,
+                mark,
+                tag,
+            } => {
+                let address = self.resolve_dns_server(host).await?;
+                log::debug(&format!(
+                    "dns: query {domain} via https://{server_name}{path}@{address} (tag={tag})"
+                ));
+                let response = tokio::time::timeout(
+                    DNS_TIMEOUT,
+                    upstream::exchange_https(address, server_name, *insecure, path, payload, *mark),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("dns https upstream timeout"))??;
+                let mut response = response;
                 let mut parsed =
                     wire::ParsedResponse::new(&mut response).context("parse dns response")?;
                 let ttl = parsed.apply_ttl(options.rewrite_ttl);
@@ -711,6 +969,38 @@ impl DnsService {
     pub fn resolver_with(self: &Arc<Self>, server: Option<String>) -> Resolver {
         Resolver::new(self.clone(), server)
     }
+}
+
+/// 解析 DNS 服务器地址（IP 或域名）。
+fn parse_dns_host(server: &config::DnsServer, default_port: u16) -> Result<DnsHost> {
+    if server.server.is_empty() {
+        bail!("dns server \"{}\" server is required", server.tag);
+    }
+    let port = if server.server_port != 0 {
+        server.server_port
+    } else {
+        default_port
+    };
+    if let Ok(address) = server.server.parse::<IpAddr>() {
+        return Ok(DnsHost::Ip(SocketAddr::new(address, port)));
+    }
+    Ok(DnsHost::Name {
+        host: server.server.clone(),
+        port,
+        resolver: if server.domain_resolver.is_empty() {
+            None
+        } else {
+            Some(server.domain_resolver.clone())
+        },
+    })
+}
+
+/// DoT/DoH 的 TLS SNI：优先 `tls.server_name`，否则用 server 主机名。
+fn dns_server_name(server: &config::DnsServer) -> String {
+    if !server.tls.server_name.is_empty() {
+        return server.tls.server_name.clone();
+    }
+    server.server.clone()
 }
 
 fn is_address_query(qtype: u16) -> bool {
