@@ -5,11 +5,13 @@ use std::sync::Arc;
 use tokio::net::TcpStream;
 
 use crate::log;
+use crate::net::PrefixedStream;
 use crate::router::{ConnMeta, RouteDecision, Router};
 
-/// 处理一条 TCP 连接（tproxy / direct / mixed 共用）。
-pub async fn handle_tcp(router: Arc<Router>, meta: ConnMeta, mut stream: TcpStream) {
-    match router.decide(&meta) {
+/// 处理一条 TCP 连接（tproxy 用；路由匹配过程中会执行 sniff）。
+pub async fn handle_tcp(router: Arc<Router>, mut meta: ConnMeta, mut stream: TcpStream) {
+    let (decision, prefetched) = router.decide_tcp(&mut meta, &mut stream).await;
+    match decision {
         RouteDecision::HijackDns => {
             log::info(&format!(
                 "hijack dns over tcp from {} via inbound[{}]",
@@ -17,7 +19,8 @@ pub async fn handle_tcp(router: Arc<Router>, meta: ConnMeta, mut stream: TcpStre
             ));
             let ctx = meta.dns_context();
             let dns = router.dns();
-            if let Err(err) = dns.handle_tcp_connection(stream, &ctx).await {
+            let client = PrefixedStream::new(prefetched, stream);
+            if let Err(err) = dns.handle_tcp_connection(client, &ctx).await {
                 log::debug(&format!("dns tcp connection closed: {err}"));
             }
         }
@@ -33,7 +36,8 @@ pub async fn handle_tcp(router: Arc<Router>, meta: ConnMeta, mut stream: TcpStre
             let resolver = router.resolver_for(&outbound);
             match outbound.dial_tcp(&destination, &resolver).await {
                 Ok(mut upstream) => {
-                    let result = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+                    let mut client = PrefixedStream::new(prefetched, stream);
+                    let result = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
                     if let Err(err) = result {
                         log::debug(&format!(
                             "connection {} -> {} via outbound[{}] closed: {err}",

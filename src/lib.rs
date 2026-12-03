@@ -17,6 +17,7 @@ pub mod outbound;
 pub mod router;
 pub mod ruleset;
 pub mod runtime;
+pub mod sniff;
 pub mod srs;
 pub mod validate;
 
@@ -25,4 +26,4 @@ pub mod validate;
 pub const VERSION: &str = "1.13.18";
 
 /// Rust 内核自身版本。
-pub const KERNEL_VERSION: &str = "0.3.0";
+pub const KERNEL_VERSION: &str = "0.4.0";

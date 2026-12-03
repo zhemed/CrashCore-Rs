@@ -13,7 +13,7 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 | 入站 | `tproxy`（TCP + UDP，IPv4，原始目的地址 / `SO_MARK` / UDP 透明写回）、`direct`（DNS 劫持口，TCP+UDP）、`mixed`（SOCKS5 CONNECT，可选用户名密码） |
 | 出站 | `hysteria2`（M5：QUIC/h3 鉴权/TLS/TCP 流转发/UDP datagram/Brutal/salamander/端口跳跃）、`direct`、`block`、`selector` |
 | DNS | UDP 上游、`fakeip`（分配/反查/TTL 改写）、`hosts`（path + predefined）、`domain`/`domain_suffix`/`domain_keyword`/`domain_regex`、本地 `.srs` 规则集、`ip_accept_any` 地址限制、缓存（`independent_cache`/TTL）、`reverse_mapping`、IPv4-only 策略 |
-| 路由 | `hijack-dns`、`sniff`、`route`/`reject` 动作、`final`（CN 分流由 iptables ipset 负责，内核不参与） |
+| 路由 | `hijack-dns`、`sniff`（TLS SNI / HTTP Host，嗅探字节回填）、`route`/`reject` 动作、`final`（CN 分流由 iptables ipset 负责，内核不参与） |
 | 平台 | IPv4-only、musl 静态、aarch64（iKuai） |
 
 完整清单与难度评估见 [docs/scope.md](docs/scope.md)。
@@ -25,8 +25,8 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 | M1 | CLI（`-h`/`version`/`format`/`check`/`run`）、多文件配置合并、日志、校验 | ✅ 完成 |
 | M2 | TProxy TCP + UDP（`IP_TRANSPARENT`/`IP_RECVORIGDSTADDR`/cmsg/透明写回）、`SO_MARK`、DNS 劫持口、SOCKS5 CONNECT、路由与 direct/block/selector 出站 | ✅ 完成 |
 | M3 | DNS 引擎：fakeip / hosts / 域名规则 / 本地 `.srs`（含 succinct-set 域名匹配器）/ 缓存 / reverse_mapping / 策略 | ✅ 完成 |
-| M4 | sniff（TLS SNI / HTTP Host） | 🚧 下一步 |
-| M5 | hysteria2（QUIC + h3 鉴权 → UDP → Brutal/混淆/端口跳跃） | ⬜ |
+| M4 | sniff：TLS ClientHello SNI / HTTP Host，按规则位置嗅探、字节回填、protocol/domain 条件 | ✅ 完成 |
+| M5 | hysteria2（QUIC + h3 鉴权 → UDP → Brutal/混淆/端口跳跃） | 🚧 下一步 |
 | M6 | 路由器真机联调、性能与内存 | ⬜ |
 
 M2/M3 已在本地 netns（`tools/test-tproxy.sh` 9 项、`tools/test-dns.sh` 12 项全过）与 iKuai arm64 真机验证：
@@ -35,6 +35,8 @@ M2/M3 已在本地 netns（`tools/test-tproxy.sh` 9 项、`tools/test-dns.sh` 12
 - M3：真实 `cn.srs` 规则集分流（baidu.com → dns_direct 真实 IP，zrco.cc → fakeip 28.0.0.x）、
   hosts、域名后缀/正则规则、ipv4_only（AAAA 空响应）、缓存、reverse_mapping；
   真机 LAN 客户端（192.168.1.2）连 fake IP → 内核反查域名 → DNS 解析 → 外网源站，TCP/UDP 均打通。
+- M4：真机 LAN 客户端（192.168.1.2）发 HTTP/TLS 到外网源站，内核嗅出 `Host` / SNI 后按域名规则
+  REJECT / 放行；被拒绝的连接没有到达源站，放行的连接源站收到完整请求；分片 ClientHello 也能识别。
 
 arm64 静态产物 1.9 MB（Go 版 61.6 MB）。
 
@@ -72,6 +74,10 @@ tools/test-tproxy.sh
 # DNS 引擎端到端测试：fakeip / hosts / 域名规则 / .srs / ipv4_only /
 # 缓存 / reverse_mapping / fakeip TCP+UDP 建连
 tools/test-dns.sh
+
+# sniff 端到端测试：TLS SNI / HTTP Host / 域名与 protocol 规则 /
+# 非 TLS-HTTP 流量字节回填 / 分片 ClientHello
+tools/test-sniff.sh
 ```
 
 端到端测试拓扑：
@@ -103,7 +109,7 @@ src/cli.rs                 CLI 入口与命令分发
 src/config.rs              配置加载、多文件合并（数组追加/对象递归/标量覆盖）
 src/validate.rs            配置子集校验（check 命令）
 src/runtime.rs             运行期：构建路由、启动入站、信号处理
-src/router.rs              路由规则匹配与动作分发
+src/router.rs              路由规则匹配与动作分发（含 TCP sniff 流程）
 src/outbound.rs            出站：direct / block / selector（hysteria2 占位）
 src/net/mod.rs             底层 socket：TProxy / cmsg 原始目的地址 / SO_MARK / 透明写回
 src/inbound/tproxy.rs      tproxy 入站（TCP + UDP 流表）
@@ -117,6 +123,7 @@ src/dns/hosts.rs           hosts 文件与 predefined 表
 src/srs.rs                 sing-box 二进制规则集（.srs）解析，含 succinct-set 域名匹配器
 src/ruleset.rs             本地规则集加载与共享
 src/cidr.rs                IP CIDR 匹配
+src/sniff.rs               流量嗅探：TLS ClientHello SNI / HTTP Host
 tools/build.sh             本地交叉编译
 tools/pack.sh              运行包打包
 tools/test-tproxy.sh       netns 端到端测试
@@ -127,7 +134,10 @@ docs/scope.md              功能清单、难度评估、里程碑
 
 - IPv4-only；IPv6 监听/策略直接报错（管理器侧需同步改 `listen: 0.0.0.0`）。
 - UDP TProxy 暂不处理 IP 分片（IPv4 大包分片）；QUIC/游戏等正常大小的 UDP 包不受影响。
-- `sniff` 动作目前只表示「继续匹配」，M4 才真正解析 TLS SNI / HTTP Host。
+- sniff 只实现 TCP 的 TLS SNI / HTTP Host；QUIC/UDP 嗅探（以及 SSH/RDP/BitTorrent 等）未实现，
+  这类流量按「嗅探不到域名」继续按后续规则/`final` 处理。
+- `mixed`（SOCKS5）入站不做 sniff：SOCKS 请求本身已带目标域名，生产配置下无影响。
+- 服务端先说话的端口（25/465/587/143/993/110/995）跳过嗅探。
 - hysteria2 出站是占位实现：配置能加载，路由到它会返回明确错误，M5 落地。
 - DNS 上游只支持 `udp`（生产管理器会改成 udp；DoH/DoT 不做）；fakeip 只有 IPv4 段
   （`inet6_range` 忽略，AAAA 查询在 `ipv4_only` 下返回空响应）。

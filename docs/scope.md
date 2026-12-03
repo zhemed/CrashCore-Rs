@@ -32,7 +32,7 @@
 
 ## 1.5 已确认决策（2026-12-04，覆盖 §1 的分档）
 
-> **进度（2026-12-04）**：M1 骨架、M2 TProxy(TCP+UDP)/DNS 劫持口/SOCKS5、M3 DNS 引擎（fakeip/hosts/.srs/缓存/reverse_mapping）已完成并在 iKuai 真机验证；下一步 M4 sniff。里程碑状态见 CrashCore-Rs/README.md。
+> **进度（2026-12-04）**：M1 骨架、M2 TProxy(TCP+UDP)/DNS 劫持口/SOCKS5、M3 DNS 引擎（fakeip/hosts/.srs/缓存/reverse_mapping）、M4 sniff（TLS SNI/HTTP Host）已完成并在 iKuai 真机验证；下一步 M5 hysteria2。里程碑状态见 CrashCore-Rs/README.md。
 
 
 用户决定：**TProxy 全功能 + hysteria2 全功能，其它一律不管。** 档位不再是 L0/L1/L2，按下表执行；§2~§9 里标 L2 / 砍 的项全部不做（除非与这两项直接相关）。§12 的勾选表作废。

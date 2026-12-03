@@ -206,7 +206,19 @@ fn validate_route(config: &Config, outbound_tags: &HashSet<String>) -> Result<()
                     );
                 }
             }
-            "hijack-dns" | "sniff" | "reject" => {}
+            "hijack-dns" | "reject" => {}
+            "sniff" => {
+                for name in &rule.sniffer.0 {
+                    let known = crate::sniff::Sniffer::parse(name).is_some()
+                        || matches!(
+                            name.as_str(),
+                            "quic" | "dns" | "stun" | "bittorrent" | "dtls" | "ssh" | "rdp" | "ntp"
+                        );
+                    if !known {
+                        bail!("route rule[{index}] unknown sniffer \"{name}\"");
+                    }
+                }
+            }
             other => {
                 bail!("route rule[{index}] action \"{other}\" is not supported by this kernel")
             }

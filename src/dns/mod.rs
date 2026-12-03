@@ -13,7 +13,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 use crate::config;
 use crate::log;
@@ -527,11 +526,14 @@ impl DnsService {
     }
 
     /// 处理一条 DNS-over-TCP 连接（长度前缀分帧）。
-    pub async fn handle_tcp_connection(
+    pub async fn handle_tcp_connection<S>(
         &self,
-        mut conn: TcpStream,
+        mut conn: S,
         ctx: &DnsQueryContext,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<()>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    {
         let mut length_buffer = [0u8; 2];
         loop {
             if conn.read_exact(&mut length_buffer).await.is_err() {

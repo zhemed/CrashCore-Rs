@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use regex::Regex;
@@ -23,6 +24,7 @@ use crate::dns::{DnsQueryContext, DnsService, Resolver};
 use crate::log;
 use crate::outbound::{Endpoint, Outbound};
 use crate::ruleset::RuleSetStore;
+use crate::sniff::{self, Sniffer};
 
 /// 网络类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +92,10 @@ pub enum RouteDecision {
 enum CompiledAction {
     Route(String),
     HijackDns,
-    Sniff,
+    Sniff {
+        timeout: Duration,
+        sniffers: Vec<Sniffer>,
+    },
     Reject,
 }
 
@@ -129,7 +134,40 @@ impl CompiledRule {
                 CompiledAction::Route(outbound.to_string())
             }
             "hijack-dns" => CompiledAction::HijackDns,
-            "sniff" => CompiledAction::Sniff,
+            "sniff" => {
+                let timeout = rule.timeout.or(sniff::DEFAULT_TIMEOUT);
+                let mut sniffers = Vec::new();
+                if rule.sniffer.is_empty() {
+                    sniffers.push(Sniffer::Tls);
+                    sniffers.push(Sniffer::Http);
+                } else {
+                    for name in &rule.sniffer.0 {
+                        match Sniffer::parse(name) {
+                            Some(sniffer) => sniffers.push(sniffer),
+                            None => {
+                                // 仅 UDP 生效或本内核未实现的嗅探器：跳过但保留配置兼容性。
+                                if !matches!(
+                                    name.as_str(),
+                                    "quic"
+                                        | "dns"
+                                        | "stun"
+                                        | "bittorrent"
+                                        | "dtls"
+                                        | "ssh"
+                                        | "rdp"
+                                        | "ntp"
+                                ) {
+                                    bail!("route rule[{index}] unknown sniffer \"{name}\"");
+                                }
+                                log::debug(&format!(
+                                    "route rule[{index}] sniffer \"{name}\" is not implemented (UDP-only or M4 out of scope), skipped"
+                                ));
+                            }
+                        }
+                    }
+                }
+                CompiledAction::Sniff { timeout, sniffers }
+            }
             "reject" => CompiledAction::Reject,
             other => {
                 bail!("route rule[{index}] action \"{other}\" is not supported by this kernel")
@@ -479,9 +517,9 @@ impl Router {
                     ));
                     return RouteDecision::HijackDns;
                 }
-                CompiledAction::Sniff => {
+                CompiledAction::Sniff { .. } => {
                     log::debug(&format!(
-                        "route rule[{}] -> sniff (skipped in M3)",
+                        "route rule[{}] -> sniff (not applicable for udp)",
                         rule.index
                     ));
                     continue;
@@ -490,6 +528,89 @@ impl Router {
             }
         }
         RouteDecision::Route(self.default_outbound.clone())
+    }
+
+    /// TCP 连接的路由：在匹配过程中执行 `sniff` 动作。
+    ///
+    /// 返回路由决策 + 嗅探时读出的字节（调用方必须先消费它）。
+    pub async fn decide_tcp(
+        &self,
+        meta: &mut ConnMeta,
+        stream: &mut tokio::net::TcpStream,
+    ) -> (RouteDecision, Vec<u8>) {
+        let mut prefetched: Vec<u8> = Vec::new();
+        for rule in &self.rules {
+            if !rule.matches(meta, &self.rule_sets) {
+                continue;
+            }
+            match &rule.action {
+                CompiledAction::Route(tag) => {
+                    let outbound = self
+                        .outbounds
+                        .get(tag)
+                        .expect("validated outbound reference")
+                        .clone();
+                    log::debug(&format!(
+                        "route rule[{}] -> outbound \"{tag}\" for tcp {} -> {}",
+                        rule.index, meta.source, meta.destination
+                    ));
+                    return (RouteDecision::Route(outbound), prefetched);
+                }
+                CompiledAction::HijackDns => {
+                    log::debug(&format!(
+                        "route rule[{}] -> hijack-dns for {} {}",
+                        rule.index, meta.inbound, meta.source
+                    ));
+                    return (RouteDecision::HijackDns, prefetched);
+                }
+                CompiledAction::Reject => return (RouteDecision::Reject, prefetched),
+                CompiledAction::Sniff { timeout, sniffers } => {
+                    if meta.sniffed_protocol.is_some() {
+                        log::debug(&format!(
+                            "route rule[{}] -> sniff skipped (already sniffed)",
+                            rule.index
+                        ));
+                        continue;
+                    }
+                    if sniffers.is_empty() {
+                        continue;
+                    }
+                    let port = meta.destination.port();
+                    if sniff::should_skip(port) {
+                        log::debug(&format!(
+                            "route rule[{}] -> sniff skipped for server-first port {port}",
+                            rule.index
+                        ));
+                        continue;
+                    }
+                    let result = sniff::peek(stream, *timeout, sniffers).await;
+                    if !prefetched.is_empty() {
+                        // 理论上前面的 sniff 已经处理过；保守合并。
+                        let mut merged = prefetched;
+                        merged.extend_from_slice(&result.bytes);
+                        prefetched = merged;
+                    } else {
+                        prefetched = result.bytes;
+                    }
+                    if let Some(sniffed) = result.sniffed {
+                        log::debug(&format!(
+                            "sniffed protocol={} domain={:?} for {} -> {}",
+                            sniffed.protocol, sniffed.domain, meta.source, meta.destination
+                        ));
+                        meta.sniffed_protocol = Some(sniffed.protocol.to_string());
+                        if let Some(domain) = sniffed.domain {
+                            if !domain.is_empty() {
+                                meta.sniffed_domain = Some(domain.to_ascii_lowercase());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (
+            RouteDecision::Route(self.default_outbound.clone()),
+            prefetched,
+        )
     }
 }
 
