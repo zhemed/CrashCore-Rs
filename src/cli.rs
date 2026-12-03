@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use crate::config;
-use crate::{log, validate, KERNEL_VERSION, VERSION};
+use crate::{log, runtime, validate, KERNEL_VERSION, VERSION};
 
 const HELP_TEXT: &str = "\
 sing-box (Rust kernel) — 兼容 sing-box 1.13.18 配置子集的内核
@@ -25,10 +25,10 @@ sing-box (Rust kernel) — 兼容 sing-box 1.13.18 配置子集的内核
   -h, --help                       显示帮助
 
 支持的配置子集：
-  入站  tproxy（TCP+UDP）/ direct（DNS 劫持口）/ mixed（SOCKS5）
+  入站  tproxy（TCP+UDP）/ direct（DNS 劫持口）/ mixed（SOCKS5 CONNECT）
   出站  hysteria2 / direct / block / selector
   DNS   udp 上游 / hosts / fakeip + 本地 .srs 规则集（IPv4-only）
-  路由  hijack-dns + final
+  路由  hijack-dns / sniff / route / reject + final
 ";
 
 #[derive(Debug, Default)]
@@ -184,8 +184,7 @@ fn attribute_config_error(options: &Options, _original: &anyhow::Error) -> Optio
             continue;
         }
         let rest: Vec<std::path::PathBuf> = files.iter().filter(|f| *f != skip).cloned().collect();
-        let value = config::load_files_value(&rest).ok()?;
-        let candidate: config::Config = serde_json::from_value(value).ok()?;
+        let candidate: config::Config = config::load_files(&rest).ok()?;
         if validate::validate(&candidate).is_ok() {
             return Some(name);
         }
@@ -201,16 +200,6 @@ fn command_run(options: &Options) -> i32 {
             return 1;
         }
     };
-    log::init(&config.log.level, config.log.timestamp);
-    if let Err(err) = validate::validate(&config) {
-        log::fatal(&format!("initialize config: {err:#}"));
-        return 1;
-    }
-    log::info(&format!(
-        "sing-box {VERSION} (rust kernel {KERNEL_VERSION}) starting, {} inbound(s), {} outbound(s)",
-        config.inbounds.len(),
-        config.outbounds.len()
-    ));
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -221,21 +210,11 @@ fn command_run(options: &Options) -> i32 {
             return 1;
         }
     };
-    runtime.block_on(async {
-        let mut sigterm = match tokio::signal::unix::signal(
-            tokio::signal::unix::SignalKind::terminate(),
-        ) {
-            Ok(signal) => signal,
-            Err(err) => {
-                log::fatal(&format!("install signal handler: {err}"));
-                return;
-            }
-        };
-        tokio::select! {
-            _ = sigterm.recv() => log::info("received SIGTERM, shutting down"),
-            _ = tokio::signal::ctrl_c() => log::info("received SIGINT, shutting down"),
+    match runtime.block_on(runtime::run(config)) {
+        Ok(()) => 0,
+        Err(err) => {
+            log::fatal(&format!("initialize: {err:#}"));
+            1
         }
-    });
-    log::info("sing-box stopped");
-    0
+    }
 }
