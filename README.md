@@ -28,7 +28,7 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 | M4 | sniff：TLS ClientHello SNI / HTTP Host，按规则位置嗅探、字节回填、protocol/domain 条件 | ✅ 完成 |
 | M5a | hysteria2 阶段 1：QUIC(quinn) + TLS(ALPN h3) + h3 鉴权 + TCP 流转发 | ✅ 完成 |
 | M5b | hysteria2 阶段 2：UDP datagram（会话 ID、分片/重组、多流并发） | ✅ 完成 |
-| M5c | hysteria2 阶段 3：Brutal/salamander/0-RTT | ⏭️ 裁剪（生产节点未启用；端口跳跃用户已确认不做） |
+| M5c | hysteria2 阶段 3：Brutal/salamander/0-RTT | ⏭️ 裁剪（用户已确认不补：生产节点未启用；端口跳跃不做） |
 | M6a | DNS 上游补齐 TCP/DoT/DoH（生产管理器实际用 DoH 的 alidns，行为等价必需） | ✅ 完成 |
 | M6b | 整机替换 Go 内核：管理器配置改动、真机切换、性能与内存对比 | ✅ 完成 |
 | M8 | 管理器发行资产切换为 CrashCore-Rs（ShellCrash-Rs 2.1.1） | ✅ 完成 |
