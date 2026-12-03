@@ -35,7 +35,13 @@ impl Strategy {
 
 #[derive(Debug)]
 pub enum DnsAction {
-    Server(String),
+    /// 路由到指定 DNS 服务器，可带策略/TTL/缓存覆盖（sing-box 的 route action 选项）。
+    Server {
+        server: String,
+        strategy: Option<Strategy>,
+        rewrite_ttl: Option<u32>,
+        disable_cache: bool,
+    },
     Reject,
     RouteOptions {
         strategy: Option<Strategy>,
@@ -68,7 +74,16 @@ impl DnsRule {
                 if rule.server.is_empty() {
                     bail!("dns rule[{index}] action route requires server");
                 }
-                DnsAction::Server(rule.server.clone())
+                DnsAction::Server {
+                    server: rule.server.clone(),
+                    strategy: Some(
+                        Strategy::parse(&rule.strategy)
+                            .map_err(|err| anyhow::anyhow!("dns rule[{index}]: {err}"))?,
+                    )
+                    .filter(|strategy| *strategy != Strategy::AsIs),
+                    rewrite_ttl: rule.rewrite_ttl,
+                    disable_cache: rule.disable_cache,
+                }
             }
             "reject" => DnsAction::Reject,
             "route-options" => DnsAction::RouteOptions {

@@ -32,7 +32,7 @@
 
 ## 1.5 已确认决策（2026-12-04，覆盖 §1 的分档）
 
-> **进度（2026-12-04）**：M1~M5（TProxy/DNS/sniff/hysteria2 TCP+UDP）与 M6a（DNS DoT/DoH，生产 DoH 配置已在 iKuai 真机验证）已完成；M5 阶段 3（Brutal/salamander/0-RTT）按「生产节点未启用」裁剪。下一步 M6b：管理器改动 + 整机替换 Go 内核 + 性能对比。里程碑状态见 CrashCore-Rs/README.md。
+> **进度（2026-12-04）**：M1~M5（TProxy/DNS/sniff/hysteria2 TCP+UDP）、M6a（DNS DoT/DoH）已完成；**M6b 已完成——iKuai 路由器已从官方 Go 内核切换到 CrashCore-Rs**（ShellCrash-Rs 2.1.1 管理，二进制 61.6MB→3.5MB、RSS 49MB→4.8MB、线程 8→3），真机验证 DNS/分流/隧道/UDP/重启恢复全部正常。M5 阶段 3（Brutal/salamander/0-RTT）按「生产节点未启用」裁剪。详见 CrashCore-Rs/README.md。
 
 
 用户决定：**TProxy 全功能 + hysteria2 全功能，其它一律不管。** 档位不再是 L0/L1/L2，按下表执行；§2~§9 里标 L2 / 砍 的项全部不做（除非与这两项直接相关）。§12 的勾选表作废。

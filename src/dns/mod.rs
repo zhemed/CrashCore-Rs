@@ -478,7 +478,19 @@ impl DnsService {
                     continue;
                 }
                 match &rule.action {
-                    DnsAction::Server(server) => {
+                    DnsAction::Server {
+                        server,
+                        strategy,
+                        rewrite_ttl,
+                        disable_cache,
+                    } => {
+                        if let Some(strategy) = strategy {
+                            options.strategy = *strategy;
+                        }
+                        if rewrite_ttl.is_some() {
+                            options.rewrite_ttl = *rewrite_ttl;
+                        }
+                        options.disable_cache |= *disable_cache;
                         selection = Some((server.clone(), Some(cursor)));
                         break;
                     }
@@ -865,16 +877,18 @@ impl DnsService {
                         .ok_or_else(|| anyhow::anyhow!("fakeip store \"{tag}\" missing"))?;
                     store.create(domain)
                 };
+                let ttl = options.rewrite_ttl.unwrap_or(DEFAULT_TTL);
                 let answers = if query.question.qtype == TYPE_A {
-                    vec![AnswerRecord::a(&query.question.name, address, DEFAULT_TTL)]
+                    vec![AnswerRecord::a(&query.question.name, address, ttl)]
                 } else {
                     Vec::new()
                 };
                 let response = wire::build_response(query, RCODE_SUCCESS, &answers);
-                Ok((response, DEFAULT_TTL, Vec::new()))
+                Ok((response, ttl, Vec::new()))
             }
             Transport::Hosts { tag, table } => {
                 log::debug(&format!("dns: hosts {domain} (tag={tag})"));
+                let ttl = options.rewrite_ttl.unwrap_or(DEFAULT_TTL);
                 match table.lookup(domain) {
                     Some(addresses) => {
                         let mut answers = Vec::new();
@@ -907,7 +921,7 @@ impl DnsService {
                             return Ok((response, 0, Vec::new()));
                         }
                         let response = wire::build_response(query, RCODE_SUCCESS, &answers);
-                        Ok((response, DEFAULT_TTL, answer_addresses))
+                        Ok((response, ttl, answer_addresses))
                     }
                     None => {
                         let response = wire::build_response(query, RCODE_NXDOMAIN, &[]);
@@ -1044,6 +1058,34 @@ mod tests {
             Some("google.com")
         );
         assert_eq!(wire::response_rcode(&response), RCODE_SUCCESS);
+    }
+
+    #[tokio::test]
+    async fn fakeip_honors_rewrite_ttl() {
+        let dns = make_service(
+            serde_json::json!({
+                "servers": [
+                    {"tag": "fake", "type": "fakeip", "inet4_range": "28.0.0.0/8"},
+                    {"tag": "direct", "type": "udp", "server": "223.5.5.5", "server_port": 53}
+                ],
+                "rules": [{"query_type": ["A"], "server": "fake", "rewrite_ttl": 1}],
+                "final": "direct",
+                "strategy": "ipv4_only"
+            }),
+            serde_json::json!({}),
+        );
+        let payload = wire::build_query(21, "example.org", TYPE_A);
+        let mut response = dns
+            .handle_query(&payload, &DnsQueryContext::default())
+            .await;
+        let parsed = wire::ParsedResponse::new(&mut response).unwrap();
+        let answer_ttl = parsed
+            .records
+            .iter()
+            .find(|record| record.rtype == TYPE_A)
+            .map(|record| record.ttl)
+            .unwrap();
+        assert_eq!(answer_ttl, 1, "fakeip 响应必须应用规则的 rewrite_ttl");
     }
 
     #[tokio::test]

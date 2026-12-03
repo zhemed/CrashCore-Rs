@@ -30,7 +30,8 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 | M5b | hysteria2 阶段 2：UDP datagram（会话 ID、分片/重组、多流并发） | ✅ 完成 |
 | M5c | hysteria2 阶段 3：Brutal/salamander/0-RTT | ⏭️ 裁剪（生产节点未启用；端口跳跃用户已确认不做） |
 | M6a | DNS 上游补齐 TCP/DoT/DoH（生产管理器实际用 DoH 的 alidns，行为等价必需） | ✅ 完成 |
-| M6b | 整机替换 Go 内核：管理器配置改动、真机切换、性能与内存对比 | 🚧 下一步 |
+| M6b | 整机替换 Go 内核：管理器配置改动、真机切换、性能与内存对比 | ✅ 完成 |
+| M8 | 管理器发行资产切换为 CrashCore-Rs（ShellCrash-Rs 2.1.1） | ✅ 完成 |
 
 M2/M3 已在本地 netns（`tools/test-tproxy.sh` 9 项、`tools/test-dns.sh` 12 项全过）与 iKuai arm64 真机验证：
 
@@ -53,6 +54,35 @@ M2/M3 已在本地 netns（`tools/test-tproxy.sh` 9 项、`tools/test-dns.sh` 12
   HTTPS 记录经 DoH 正常返回；DoH 的 TLS 证书用 webpki 根正规校验通过。
 
 arm64 静态产物 3.2 MB（Go 版 61.6 MB）。
+
+## 生产替换记录（2026-12-04，iKuai 192.168.1.1）
+
+路由器已从官方 Go 内核切换为本项目 Rust 内核，由 ShellCrash-Rs 2.1.1 管理（管理器会自动
+识别内核类型并生成 IPv4-only 配置：`listen 0.0.0.0`、DNS `ipv4_only`、本地 `cn.srs`）。
+
+| 指标 | Go 内核（切换前） | CrashCore-Rs（切换后） |
+|---|---|---|
+| 二进制 | 61.6 MB | **3.5 MB** |
+| 常驻内存 VmRSS | 49.0 MB | **4.8 MB** |
+| 线程数 | 8 | **3** |
+| TCP 入站 | 7893（TProxy，IPv4+IPv6） | 7893（TProxy，TCP+UDP，IPv4） |
+| DNS 入站 | 1053 | 1053（DoH 上游 + fakeip） |
+| SOCKS5 入站 | 7890 | 7890 |
+
+真机验证（LAN 客户端 192.168.1.2）：
+
+- DNS：`baidu.com` 走 cn.srs → DoH 返回真实 IP；`google.com`/`www.apple.com` 返回 fakeip
+  （`rewrite_ttl=1`）；`time.android.com` 命中 hosts；
+- 流量：CN 站点直连 200；Google 经 hysteria2 隧道 200；`api.ipify.org` 出口 IP 为 VPS；
+  SOCKS5 7890 同样经隧道；UDP（含 1200/1400/3000 字节，走分片/重组）回显正常；
+- 重启恢复：内核重启后不需要清客户端缓存即可继续访问（fakeip TTL=1 生效）；
+- 内核日志无 ERROR/FATAL。
+
+回滚：切换前的管理器、Go 内核包与配置已备份在路由器 `/root/sc-rollback-backup/`
+（`crash.old`、`CrashCore-go.tar.gz`、`configs/`、`jsons/`）。回滚步骤：
+把 `crash.old` 覆盖回 `/usr/share/ShellCrash/crash`、`CrashCore-go.tar.gz` 覆盖回
+`/usr/share/ShellCrash/CrashCore.tar.gz`，删除 `/tmp/ShellCrash/CrashCore`，执行
+`/usr/share/ShellCrash/crash -s restart` 即可（管理器会自动切回官方内核配置分支）。
 
 ## 构建（本地编译，不使用 GitHub CI）
 
