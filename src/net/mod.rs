@@ -141,6 +141,20 @@ pub fn create_udp_writeback(bind: SocketAddr) -> Result<StdUdpSocket> {
     Ok(socket.into())
 }
 
+/// 绑定一个未连接的 UDP socket（QUIC 客户端用），设置 `SO_MARK`。
+pub fn create_udp_client_socket(mark: u32) -> Result<StdUdpSocket> {
+    let address: SocketAddr = "0.0.0.0:0"
+        .parse()
+        .expect("hard-coded socket address is valid");
+    let socket = new_socket(address, libc::SOCK_DGRAM)?;
+    set_mark(socket.as_raw_fd(), mark).context("set SO_MARK on quic socket")?;
+    socket
+        .bind(&address.into())
+        .context("bind quic client socket")?;
+    socket.set_nonblocking(true)?;
+    Ok(socket.into())
+}
+
 /// 异步 TCP 出站连接（设置 `SO_MARK`）。
 pub async fn dial_tcp(addr: SocketAddr, mark: u32) -> Result<tokio::net::TcpStream> {
     let socket = if addr.is_ipv4() {

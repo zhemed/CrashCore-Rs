@@ -364,11 +364,13 @@ impl Router {
                     );
                 }
                 "hysteria2" => {
+                    let options = crate::hysteria2::Hysteria2Options::from_config(outbound, mark)
+                        .with_context(|| format!("outbound \"{}\"", outbound.tag))?;
                     outbounds.insert(
                         outbound.tag.clone(),
                         Arc::new(Outbound::Hysteria2 {
                             tag: outbound.tag.clone(),
-                            config: Box::new(outbound.clone()),
+                            client: crate::hysteria2::Hysteria2Client::new(options),
                         }),
                     );
                 }
@@ -634,7 +636,8 @@ mod tests {
             ],
             "outbounds": [
                 {"type": "selector", "tag": "proxy", "outbounds": ["node"]},
-                {"type": "hysteria2", "tag": "node", "server": "example.com", "server_port": 443},
+                {"type": "hysteria2", "tag": "node", "server": "example.com", "server_port": 443,
+                 "tls": {"enabled": true, "server_name": "example.com", "insecure": true, "alpn": "h3"}},
                 {"type": "direct", "tag": "DIRECT"},
                 {"type": "block", "tag": "REJECT"}
             ],

@@ -13,7 +13,6 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use tokio::net::{TcpStream, UdpSocket};
 
-use crate::config;
 use crate::dns::Resolver;
 use crate::log;
 use crate::net;
@@ -104,6 +103,74 @@ impl UdpReturn {
     }
 }
 
+/// 出站返回的连接：直连是 TCP，hysteria2 是 QUIC 流。
+pub enum OutboundStream {
+    Tcp(TcpStream),
+    Hysteria2(crate::hysteria2::Hysteria2Stream),
+}
+
+impl tokio::io::AsyncRead for OutboundStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            OutboundStream::Tcp(stream) => {
+                tokio::io::AsyncRead::poll_read(std::pin::Pin::new(stream), context, buffer)
+            }
+            OutboundStream::Hysteria2(stream) => {
+                tokio::io::AsyncRead::poll_read(std::pin::Pin::new(stream), context, buffer)
+            }
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for OutboundStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match self.get_mut() {
+            OutboundStream::Tcp(stream) => {
+                tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(stream), context, buffer)
+            }
+            OutboundStream::Hysteria2(stream) => {
+                tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(stream), context, buffer)
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            OutboundStream::Tcp(stream) => {
+                tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(stream), context)
+            }
+            OutboundStream::Hysteria2(stream) => {
+                tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(stream), context)
+            }
+        }
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match self.get_mut() {
+            OutboundStream::Tcp(stream) => {
+                tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(stream), context)
+            }
+            OutboundStream::Hysteria2(stream) => {
+                tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(stream), context)
+            }
+        }
+    }
+}
+
 /// 一个到目标的 UDP 会话（direct 出站 = 一个 connected socket）。
 pub struct UdpSession {
     socket: Arc<UdpSocket>,
@@ -127,10 +194,9 @@ pub enum Outbound {
     Block {
         tag: String,
     },
-    /// M5 实现；当前只保留配置，任何路由到它的连接都会返回明确错误。
     Hysteria2 {
         tag: String,
-        config: Box<config::Outbound>,
+        client: Arc<crate::hysteria2::Hysteria2Client>,
     },
 }
 
@@ -149,6 +215,7 @@ impl Outbound {
             Outbound::Direct {
                 domain_resolver, ..
             } => domain_resolver.as_deref(),
+            Outbound::Hysteria2 { client, .. } => client.options().domain_resolver.as_deref(),
             _ => None,
         }
     }
@@ -158,19 +225,19 @@ impl Outbound {
     }
 
     /// 建 TCP 连接。
-    pub async fn dial_tcp(&self, dest: &Endpoint, resolver: &Resolver) -> Result<TcpStream> {
+    pub async fn dial_tcp(&self, dest: &Endpoint, resolver: &Resolver) -> Result<OutboundStream> {
         match self {
             Outbound::Direct { mark, tag, .. } => {
                 let address = dest.resolve_ip(resolver).await?;
                 log::debug(&format!("outbound[{tag}] dial tcp {address} (mark={mark})"));
-                net::dial_tcp(address, *mark).await
+                Ok(OutboundStream::Tcp(net::dial_tcp(address, *mark).await?))
             }
             Outbound::Block { tag } => {
                 bail!("rejected by outbound[{tag}]")
             }
-            Outbound::Hysteria2 { tag, .. } => {
-                bail!("outbound[{tag}] type hysteria2 is not implemented yet (milestone M5)")
-            }
+            Outbound::Hysteria2 { client, .. } => Ok(OutboundStream::Hysteria2(
+                client.dial_tcp(dest, resolver).await?,
+            )),
         }
     }
 
@@ -228,7 +295,7 @@ impl Outbound {
                 Ok(None)
             }
             Outbound::Hysteria2 { tag, .. } => {
-                bail!("outbound[{tag}] type hysteria2 is not implemented yet (milestone M5)")
+                bail!("outbound[{tag}] hysteria2 UDP is not implemented yet (M5 stage 2)")
             }
         }
     }

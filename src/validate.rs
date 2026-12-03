@@ -159,6 +159,12 @@ fn validate_outbounds(config: &Config) -> Result<HashSet<String>> {
                 if outbound.server_port == 0 {
                     bail!("outbound \"{}\" server_port is required", outbound.tag);
                 }
+                if !outbound.tls.enabled {
+                    bail!(
+                        "outbound \"{}\" hysteria2 requires tls.enabled",
+                        outbound.tag
+                    );
+                }
             }
             _ => {}
         }
@@ -391,7 +397,8 @@ mod tests {
             "inbounds": [{"type": "tproxy", "tag": "tproxy-in", "listen": "0.0.0.0", "listen_port": 7893}],
             "outbounds": [
                 {"type": "selector", "tag": "proxy", "outbounds": ["node"]},
-                {"type": "hysteria2", "tag": "node", "server": "example.com", "server_port": 443},
+                {"type": "hysteria2", "tag": "node", "server": "example.com", "server_port": 443,
+                 "tls": {"enabled": true, "server_name": "example.com", "insecure": true, "alpn": "h3"}},
                 {"type": "direct", "tag": "DIRECT"}
             ],
             "route": {"final": "proxy"},

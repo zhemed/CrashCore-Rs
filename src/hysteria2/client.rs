@@ -1,0 +1,444 @@
+//! hysteria2 客户端（M5）。
+//!
+//! 流程（对照 sing-quic `hysteria2/client.go`）：
+//! 1. UDP 打洞到服务器 → QUIC 连接（TLS ALPN=h3，可选 salamander 混淆）；
+//! 2. 在 QUIC 上跑 HTTP/3，POST `https://hysteria/auth` 完成鉴权（233 = OK）；
+//! 3. 之后每条 TCP 连接开一个 QUIC 双向流，先写 TCP 请求帧（0x401 + 地址 + padding），
+//!    读 TCP 响应帧后进入双向数据转发；
+//! 4. UDP 走 QUIC datagram（M5 阶段 2）。
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, Context, Result};
+
+use crate::config;
+use crate::dns::Resolver;
+use crate::log;
+use crate::net;
+use crate::outbound::Endpoint;
+
+use super::protocol;
+
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
+const STREAM_RECEIVE_WINDOW: u64 = 8 * 1024 * 1024;
+const CONNECTION_RECEIVE_WINDOW: u64 = 20 * 1024 * 1024;
+const MBPS_TO_BPS: u64 = 125_000;
+
+#[derive(Debug, Clone)]
+pub struct ObfsOptions {
+    pub kind: String,
+    pub password: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct Hysteria2Options {
+    pub server: String,
+    pub server_port: u16,
+    pub password: String,
+    pub up_mbps: u32,
+    pub down_mbps: u32,
+    pub server_name: String,
+    pub insecure: bool,
+    pub alpn: Vec<String>,
+    pub obfs: Option<ObfsOptions>,
+    pub udp_disabled: bool,
+    pub routing_mark: u32,
+    pub domain_resolver: Option<String>,
+}
+
+impl Hysteria2Options {
+    pub fn from_config(outbound: &config::Outbound, default_mark: u32) -> Result<Self> {
+        if outbound.server.is_empty() {
+            bail!("hysteria2 outbound requires server");
+        }
+        if outbound.server_port == 0 {
+            bail!("hysteria2 outbound requires server_port");
+        }
+        if !outbound.tls.enabled {
+            bail!("hysteria2 outbound requires tls.enabled");
+        }
+        let alpn = outbound.tls.alpn.0.clone();
+        let udp_disabled = !outbound.network.is_empty() && !outbound.network.contains("udp");
+        let obfs = if outbound.obfs.kind.is_empty() {
+            None
+        } else {
+            if outbound.obfs.kind != "salamander" {
+                bail!(
+                    "hysteria2 obfs type \"{}\" is not supported (only salamander)",
+                    outbound.obfs.kind
+                );
+            }
+            Some(ObfsOptions {
+                kind: outbound.obfs.kind.clone(),
+                password: outbound.obfs.password.clone(),
+            })
+        };
+        if !outbound.server_ports.is_empty() {
+            log::warn("hysteria2 server_ports (port hopping) is not supported, using server_port");
+        }
+        Ok(Self {
+            server: outbound.server.clone(),
+            server_port: outbound.server_port,
+            password: outbound.password.clone(),
+            up_mbps: outbound.up_mbps,
+            down_mbps: outbound.down_mbps,
+            server_name: outbound.tls.server_name.clone(),
+            insecure: outbound.tls.insecure,
+            alpn,
+            obfs,
+            udp_disabled,
+            routing_mark: if outbound.routing_mark != 0 {
+                outbound.routing_mark
+            } else {
+                default_mark
+            },
+            domain_resolver: if outbound.domain_resolver.is_empty() {
+                None
+            } else {
+                Some(outbound.domain_resolver.clone())
+            },
+        })
+    }
+}
+
+/// 一条已经完成鉴权、可复用的 QUIC 连接。
+pub struct Hysteria2Connection {
+    _endpoint: quinn::Endpoint,
+    connection: quinn::Connection,
+    /// 必须持有：最后一个 SendRequest drop 时 h3 会关闭整条 QUIC 连接。
+    _keepalive: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+    _driver: tokio::task::JoinHandle<()>,
+    pub udp_enabled: bool,
+}
+
+impl Hysteria2Connection {
+    fn is_alive(&self) -> bool {
+        self.connection.close_reason().is_none()
+    }
+}
+
+/// hysteria2 客户端：惰性建立并复用一条 QUIC 连接。
+pub struct Hysteria2Client {
+    options: Hysteria2Options,
+    state: tokio::sync::Mutex<Option<Arc<Hysteria2Connection>>>,
+}
+
+impl Hysteria2Client {
+    pub fn new(options: Hysteria2Options) -> Arc<Self> {
+        Arc::new(Self {
+            options,
+            state: tokio::sync::Mutex::new(None),
+        })
+    }
+
+    pub fn options(&self) -> &Hysteria2Options {
+        &self.options
+    }
+
+    async fn server_address(&self, resolver: &Resolver) -> Result<SocketAddr> {
+        if let Ok(address) = self.options.server.parse::<IpAddr>() {
+            return Ok(SocketAddr::new(address, self.options.server_port));
+        }
+        let addresses = resolver.resolve(&self.options.server).await?;
+        let address = addresses
+            .iter()
+            .find(|address| address.is_ipv4())
+            .or_else(|| addresses.first())
+            .with_context(|| format!("resolve hysteria2 server {}", self.options.server))?;
+        Ok(SocketAddr::new(*address, self.options.server_port))
+    }
+
+    async fn connection(&self, resolver: &Resolver) -> Result<Arc<Hysteria2Connection>> {
+        let mut guard = self.state.lock().await;
+        if let Some(connection) = guard.as_ref() {
+            if connection.is_alive() {
+                return Ok(connection.clone());
+            }
+            log::debug("hysteria2: reconnecting (previous QUIC connection closed)");
+        }
+        let connection = self.connect(resolver).await?;
+        *guard = Some(connection.clone());
+        Ok(connection)
+    }
+
+    fn build_client_config(&self) -> Result<quinn::ClientConfig> {
+        let rustls_config = super::tls::build_client_config(
+            &self.options.server_name,
+            self.options.insecure,
+            &self.options.alpn,
+        )?;
+        let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_config)
+            .context("build quinn crypto config")?;
+        let mut client_config = quinn::ClientConfig::new(Arc::new(quic_crypto));
+        let mut transport = quinn::TransportConfig::default();
+        transport.max_idle_timeout(Some(
+            MAX_IDLE_TIMEOUT
+                .try_into()
+                .context("hysteria2 idle timeout")?,
+        ));
+        transport.keep_alive_interval(Some(KEEP_ALIVE_INTERVAL));
+        transport.stream_receive_window(
+            STREAM_RECEIVE_WINDOW
+                .try_into()
+                .context("hysteria2 stream window")?,
+        );
+        transport.receive_window(
+            CONNECTION_RECEIVE_WINDOW
+                .try_into()
+                .context("hysteria2 connection window")?,
+        );
+        if !self.options.udp_disabled {
+            transport.datagram_receive_buffer_size(Some(1024 * 1024));
+        }
+        client_config.transport_config(Arc::new(transport));
+        Ok(client_config)
+    }
+
+    async fn connect(&self, resolver: &Resolver) -> Result<Arc<Hysteria2Connection>> {
+        if self.options.obfs.is_some() {
+            bail!("hysteria2 obfs (salamander) is not implemented yet (M5 stage 3)");
+        }
+        let server_address = self.server_address(resolver).await?;
+        log::info(&format!(
+            "hysteria2: connecting to {} ({}:{})",
+            server_address, self.options.server, self.options.server_port
+        ));
+
+        let socket = net::create_udp_client_socket(self.options.routing_mark)
+            .context("create hysteria2 udp socket")?;
+        let runtime = Arc::new(quinn::TokioRuntime);
+        let mut endpoint =
+            quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, runtime)
+                .context("create quinn endpoint")?;
+        endpoint.set_default_client_config(self.build_client_config()?);
+
+        let server_name = if !self.options.server_name.is_empty() {
+            self.options.server_name.clone()
+        } else {
+            self.options.server.clone()
+        };
+        let connecting = endpoint
+            .connect(server_address, &server_name)
+            .with_context(|| format!("start quic connection to {server_address}"))?;
+        let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
+            .await
+            .context("quic handshake timeout")?
+            .context("quic handshake")?;
+        log::debug(&format!(
+            "hysteria2: quic connected, remote={server_address}"
+        ));
+
+        // HTTP/3 鉴权。
+        let authenticated = self.authenticate(&connection).await?;
+        log::info(&format!(
+            "hysteria2: authenticated (udp_enabled={}, server_rx={})",
+            authenticated.udp_enabled, authenticated.receive_bps
+        ));
+        Ok(Arc::new(Hysteria2Connection {
+            _endpoint: endpoint,
+            connection,
+            _keepalive: authenticated.keepalive,
+            _driver: authenticated.driver,
+            udp_enabled: authenticated.udp_enabled,
+        }))
+    }
+
+    async fn authenticate(&self, connection: &quinn::Connection) -> Result<AuthResult> {
+        let quic_connection = h3_quinn::Connection::new(connection.clone());
+        let (mut driver, mut send_request) = h3::client::new(quic_connection)
+            .await
+            .context("initialize h3 client")?;
+        let driver = tokio::spawn(async move {
+            let error = std::future::poll_fn(|context| driver.poll_close(context)).await;
+            log::debug(&format!("hysteria2: h3 driver finished: {error:?}"));
+        });
+
+        let rx_bps = u64::from(self.options.down_mbps) * MBPS_TO_BPS;
+        let padding = protocol::auth_request_padding();
+        let request = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(format!(
+                "https://{}{}",
+                protocol::URL_HOST,
+                protocol::URL_PATH
+            ))
+            .header(protocol::HEADER_AUTH, &self.options.password)
+            .header(protocol::HEADER_CC_RX, rx_bps.to_string())
+            .header(
+                protocol::HEADER_PADDING,
+                String::from_utf8_lossy(&padding).to_string(),
+            )
+            .body(())
+            .context("build hysteria2 auth request")?;
+        let mut stream = send_request
+            .send_request(request)
+            .await
+            .context("send hysteria2 auth request")?;
+        let response = stream
+            .recv_response()
+            .await
+            .context("read hysteria2 auth response")?;
+        let status = response.status().as_u16();
+        if status != protocol::STATUS_AUTH_OK {
+            bail!("hysteria2 authentication failed, status code: {status}");
+        }
+        let udp_enabled = response
+            .headers()
+            .get(protocol::HEADER_UDP_ENABLED)
+            .and_then(|value| value.to_str().ok())
+            .map(|value| value.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let server_rx = response
+            .headers()
+            .get(protocol::HEADER_CC_RX)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        Ok(AuthResult {
+            udp_enabled,
+            receive_bps: server_rx,
+            keepalive: send_request,
+            driver,
+        })
+    }
+
+    /// 通过隧道建立一条 TCP 连接。
+    pub async fn dial_tcp(
+        &self,
+        destination: &Endpoint,
+        resolver: &Resolver,
+    ) -> Result<Hysteria2Stream> {
+        let connection = self.connection(resolver).await?;
+        let (mut send, recv) = connection
+            .connection
+            .open_bi()
+            .await
+            .context("hysteria2: open quic stream")?;
+        let address = protocol::format_endpoint(destination);
+        let padding = protocol::tcp_request_padding();
+        let request = protocol::build_tcp_request(&address, &padding);
+        send.write_all(&request)
+            .await
+            .context("hysteria2: write tcp request")?;
+        let mut response_stream = recv;
+        let response = protocol::read_tcp_response(&mut response_stream)
+            .await
+            .context("hysteria2: read tcp response")?;
+        if !response.ok {
+            bail!("hysteria2 remote error: {}", response.message);
+        }
+        log::debug(&format!(
+            "hysteria2: tcp stream to {destination} established"
+        ));
+        Ok(Hysteria2Stream {
+            send,
+            recv: response_stream,
+        })
+    }
+}
+
+struct AuthResult {
+    udp_enabled: bool,
+    receive_bps: u64,
+    keepalive: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
+    driver: tokio::task::JoinHandle<()>,
+}
+
+/// 通过 hysteria2 隧道转发的一条 TCP 连接（QUIC 双向流）。
+pub struct Hysteria2Stream {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+}
+
+impl tokio::io::AsyncRead for Hysteria2Stream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut self.recv), context, buffer)
+    }
+}
+
+impl tokio::io::AsyncWrite for Hysteria2Stream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+        buffer: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut self.send), context, buffer)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncWrite::poll_flush(std::pin::Pin::new(&mut self.send), context)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        context: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        tokio::io::AsyncWrite::poll_shutdown(std::pin::Pin::new(&mut self.send), context)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn outbound_json() -> serde_json::Value {
+        serde_json::json!({
+            "type": "hysteria2",
+            "tag": "node",
+            "server": "zrco.cc",
+            "server_port": 443,
+            "password": "secret",
+            "up_mbps": 100,
+            "down_mbps": 100,
+            "tls": { "enabled": true, "server_name": "zrco.cc", "insecure": true, "alpn": ["h3"] }
+        })
+    }
+
+    #[test]
+    fn options_from_config() {
+        let outbound: config::Outbound = serde_json::from_value(outbound_json()).unwrap();
+        let options = Hysteria2Options::from_config(&outbound, 7894).unwrap();
+        assert_eq!(options.server, "zrco.cc");
+        assert_eq!(options.server_port, 443);
+        assert_eq!(options.routing_mark, 7894);
+        assert!(!options.udp_disabled);
+        assert_eq!(options.alpn, vec!["h3".to_string()]);
+        assert_eq!(options.up_mbps, 100);
+    }
+
+    #[test]
+    fn tls_is_required() {
+        let mut value = outbound_json();
+        value["tls"]["enabled"] = serde_json::json!(false);
+        let outbound: config::Outbound = serde_json::from_value(value).unwrap();
+        assert!(Hysteria2Options::from_config(&outbound, 0).is_err());
+    }
+
+    #[test]
+    fn unknown_obfs_is_rejected() {
+        let mut value = outbound_json();
+        value["obfs"] = serde_json::json!({"type": "other", "password": "x"});
+        let outbound: config::Outbound = serde_json::from_value(value).unwrap();
+        assert!(Hysteria2Options::from_config(&outbound, 0).is_err());
+    }
+
+    #[test]
+    fn network_tcp_only_disables_udp() {
+        let mut value = outbound_json();
+        value["network"] = serde_json::json!("tcp");
+        let outbound: config::Outbound = serde_json::from_value(value).unwrap();
+        let options = Hysteria2Options::from_config(&outbound, 0).unwrap();
+        assert!(options.udp_disabled);
+    }
+}

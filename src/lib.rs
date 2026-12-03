@@ -10,6 +10,7 @@ pub mod cidr;
 pub mod cli;
 pub mod config;
 pub mod dns;
+pub mod hysteria2;
 pub mod inbound;
 pub mod log;
 pub mod net;
@@ -26,4 +27,4 @@ pub mod validate;
 pub const VERSION: &str = "1.13.18";
 
 /// Rust 内核自身版本。
-pub const KERNEL_VERSION: &str = "0.4.0";
+pub const KERNEL_VERSION: &str = "0.5.0";
