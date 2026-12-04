@@ -51,6 +51,7 @@ async fn serve_tcp(
         match listener.accept().await {
             Ok((stream, peer)) => {
                 failures = 0;
+                let _ = stream.set_nodelay(true);
                 let users = users.clone();
                 let router = router.clone();
                 let tag = tag.clone();

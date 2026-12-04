@@ -75,6 +75,7 @@ async fn serve_tcp(router: Arc<Router>, tag: String, listener: tokio::net::TcpLi
         match listener.accept().await {
             Ok((stream, peer)) => {
                 failures = 0;
+                let _ = stream.set_nodelay(true);
                 let Ok(destination) = stream.local_addr() else {
                     continue;
                 };

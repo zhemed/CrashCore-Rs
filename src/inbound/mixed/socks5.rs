@@ -204,7 +204,7 @@ async fn handle_connect(
     log::info(&format!(
         "inbound connection from {peer} to {destination} using inbound[{tag}] (socks5)"
     ));
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+    let _ = crate::net::relay(&mut stream, &mut upstream).await;
     Ok(())
 }
 

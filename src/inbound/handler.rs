@@ -51,7 +51,7 @@ pub async fn handle_tcp(router: Arc<Router>, mut meta: ConnMeta, mut stream: Tcp
             match outbound.dial_tcp(&destination, &resolver).await {
                 Ok(mut upstream) => {
                     let mut client = PrefixedStream::new(prefetched, stream);
-                    let result = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                    let result = crate::net::relay(&mut client, &mut upstream).await;
                     if let Err(err) = result {
                         log::debug(&format!(
                             "connection {} -> {} via outbound[{}] closed: {err}",

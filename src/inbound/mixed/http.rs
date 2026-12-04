@@ -100,7 +100,7 @@ async fn handle_connect(
     log::info(&format!(
         "inbound connection from {peer} to {destination} using inbound[{tag}] (http)"
     ));
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+    let _ = crate::net::relay(&mut stream, &mut upstream).await;
     Ok(())
 }
 
@@ -153,7 +153,7 @@ async fn handle_forward(
     log::info(&format!(
         "inbound connection from {peer} to {destination} using inbound[{tag}] (http)"
     ));
-    let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
+    let _ = crate::net::relay(&mut stream, &mut upstream).await;
     Ok(())
 }
 

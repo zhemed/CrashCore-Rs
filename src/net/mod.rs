@@ -155,7 +155,7 @@ pub fn create_udp_client_socket(mark: u32) -> Result<StdUdpSocket> {
     Ok(socket.into())
 }
 
-/// 异步 TCP 出站连接（设置 `SO_MARK`）。
+/// 异步 TCP 出站连接（设置 `SO_MARK`，并关闭 Nagle 以降低小包延迟）。
 pub async fn dial_tcp(addr: SocketAddr, mark: u32) -> Result<tokio::net::TcpStream> {
     let socket = if addr.is_ipv4() {
         tokio::net::TcpSocket::new_v4()?
@@ -163,10 +163,24 @@ pub async fn dial_tcp(addr: SocketAddr, mark: u32) -> Result<tokio::net::TcpStre
         tokio::net::TcpSocket::new_v6()?
     };
     set_mark(socket.as_raw_fd(), mark).context("set SO_MARK on tcp outbound")?;
-    socket
+    let stream = socket
         .connect(addr)
         .await
-        .with_context(|| format!("connect tcp {addr}"))
+        .with_context(|| format!("connect tcp {addr}"))?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
+}
+
+/// 双向转发的缓冲大小（tokio 默认 8KiB，大流量下 syscall/唤醒偏多）。
+const RELAY_BUF_SIZE: usize = 32 * 1024;
+
+/// 双向转发：用更大缓冲降低大流量下的系统调用与调度开销。
+pub async fn relay<A, B>(a: &mut A, b: &mut B) -> std::io::Result<(u64, u64)>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tokio::io::copy_bidirectional_with_sizes(a, b, RELAY_BUF_SIZE, RELAY_BUF_SIZE).await
 }
 
 /// 异步 UDP 出站 socket（connect 到目标，设置 `SO_MARK`）。
