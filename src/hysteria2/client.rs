@@ -26,7 +26,7 @@ use super::packet::{self, UdpDefragger};
 use super::protocol::{self, UdpMessage};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-/// 等待服务端 TCP 响应帧的超时：超时说明缓存的 QUIC 连接已经失效，需要重连。
+/// 等待服务端 TCP 响应帧的超时；超时说明缓存的 QUIC 连接已失效（会关闭连接，下次请求重连）。
 const TCP_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -507,7 +507,7 @@ impl Hysteria2Client {
             let connection = self.connection(resolver).await?;
             match self.dial_tcp_on(&connection, destination).await {
                 Ok(stream) => return Ok(stream),
-                Err(err) if attempt == 0 && !is_remote_error(&err) => {
+                Err(err) if attempt == 0 => {
                     log::warn(&format!(
                         "hysteria2: tcp stream to {destination} failed ({err:#}), reconnecting"
                     ));
@@ -536,47 +536,18 @@ impl Hysteria2Client {
         send.write_all(&request)
             .await
             .context("hysteria2: write tcp request")?;
-        let mut response_stream = recv;
-        let response = tokio::time::timeout(
-            TCP_REPLY_TIMEOUT,
-            protocol::read_tcp_response(&mut response_stream),
-        )
-        .await
-        .context("hysteria2: tcp response timeout")?
-        .context("hysteria2: read tcp response")?;
-        if !response.ok {
-            return Err(RemoteError {
-                message: response.message,
-            }
-            .into());
-        }
-        log::debug(&format!(
-            "hysteria2: tcp stream to {destination} established"
-        ));
+        log::debug(&format!("hysteria2: tcp stream to {destination} opened"));
         Ok(Hysteria2Stream {
             send,
-            recv: response_stream,
+            recv,
+            connection: connection.connection.clone(),
+            response_timeout: Box::pin(tokio::time::sleep(TCP_REPLY_TIMEOUT)),
+            response: ResponseState::Pending,
+            response_buffer: Vec::new(),
+            pending: Vec::new(),
+            pending_offset: 0,
         })
     }
-}
-
-/// 远端应用层错误（服务端返回 TCP 响应帧错误，如目标不可达/超时）。
-/// 这类错误重连也没用，不能触发连接级重试。
-#[derive(Debug)]
-struct RemoteError {
-    message: String,
-}
-
-impl std::fmt::Display for RemoteError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "hysteria2 remote error: {}", self.message)
-    }
-}
-
-impl std::error::Error for RemoteError {}
-
-fn is_remote_error(error: &anyhow::Error) -> bool {
-    error.root_cause().is::<RemoteError>()
 }
 
 struct AuthResult {
@@ -712,9 +683,70 @@ impl Drop for Hysteria2UdpSession {
 }
 
 /// 通过 hysteria2 隧道转发的一条 TCP 连接（QUIC 双向流）。
+#[derive(Debug)]
+enum ResponseState {
+    /// 还没读到服务端 TCP 响应帧。
+    Pending,
+    /// 响应帧已确认成功。
+    Ready,
+    /// 服务端返回错误（消息内容）。
+    Failed(String),
+}
+
 pub struct Hysteria2Stream {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
+    /// 用于响应超时后关闭整条 QUIC 连接，让下一次请求重新握手。
+    connection: quinn::Connection,
+    /// TCP 响应帧等待超时（懒解析期间生效）。
+    response_timeout: std::pin::Pin<Box<tokio::time::Sleep>>,
+    response: ResponseState,
+    /// 已读出但还没解析完的响应帧字节。
+    response_buffer: Vec<u8>,
+    /// 响应帧之后多读出来的应用数据（需要先返回给调用方）。
+    pending: Vec<u8>,
+    pending_offset: usize,
+}
+
+impl Hysteria2Stream {
+    /// 尝试从缓冲区解析 TCP 响应帧；返回 Some(总消耗字节数或错误消息)。
+    fn parse_response(&self) -> Option<Result<usize, String>> {
+        let buffer = &self.response_buffer;
+        if buffer.is_empty() {
+            return None;
+        }
+        let status = buffer[0];
+        let mut offset = 1;
+        let (message_len, used) = protocol::read_varint(&buffer[offset..])?;
+        offset += used;
+        let message_len = message_len as usize;
+        if message_len > protocol::MAX_MESSAGE_LENGTH {
+            return Some(Err("invalid tcp response message length".to_string()));
+        }
+        if buffer.len() < offset + message_len {
+            return None;
+        }
+        let message = String::from_utf8_lossy(&buffer[offset..offset + message_len]).to_string();
+        offset += message_len;
+        let (padding_len, used) = protocol::read_varint(&buffer[offset..])?;
+        offset += used;
+        let padding_len = padding_len as usize;
+        if padding_len > protocol::MAX_PADDING_LENGTH {
+            return Some(Err("invalid tcp response padding length".to_string()));
+        }
+        if buffer.len() < offset + padding_len {
+            return None;
+        }
+        offset += padding_len;
+        if status != 0 {
+            return Some(Err(if message.is_empty() {
+                "tcp request rejected by server".to_string()
+            } else {
+                message
+            }));
+        }
+        Some(Ok(offset))
+    }
 }
 
 impl tokio::io::AsyncRead for Hysteria2Stream {
@@ -723,7 +755,85 @@ impl tokio::io::AsyncRead for Hysteria2Stream {
         context: &mut std::task::Context<'_>,
         buffer: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        tokio::io::AsyncRead::poll_read(std::pin::Pin::new(&mut self.recv), context, buffer)
+        let this = &mut *self;
+        loop {
+            match &this.response {
+                ResponseState::Failed(message) => {
+                    return std::task::Poll::Ready(Err(std::io::Error::new(
+                        std::io::ErrorKind::ConnectionReset,
+                        format!("hysteria2 remote error: {message}"),
+                    )));
+                }
+                ResponseState::Ready => {
+                    if this.pending_offset < this.pending.len() {
+                        let remaining = &this.pending[this.pending_offset..];
+                        let length = remaining.len().min(buffer.remaining());
+                        buffer.put_slice(&remaining[..length]);
+                        this.pending_offset += length;
+                        return std::task::Poll::Ready(Ok(()));
+                    }
+                    return tokio::io::AsyncRead::poll_read(
+                        std::pin::Pin::new(&mut this.recv),
+                        context,
+                        buffer,
+                    );
+                }
+                ResponseState::Pending => {
+                    if let Some(result) = this.parse_response() {
+                        match result {
+                            Ok(consumed) => {
+                                this.pending = this.response_buffer[consumed..].to_vec();
+                                this.pending_offset = 0;
+                                this.response = ResponseState::Ready;
+                                continue;
+                            }
+                            Err(message) => {
+                                this.response = ResponseState::Failed(message.clone());
+                                return std::task::Poll::Ready(Err(std::io::Error::new(
+                                    std::io::ErrorKind::ConnectionReset,
+                                    format!("hysteria2 remote error: {message}"),
+                                )));
+                            }
+                        }
+                    }
+                    let mut temporary = [0u8; 512];
+                    let mut read_buffer = tokio::io::ReadBuf::new(&mut temporary);
+                    match tokio::io::AsyncRead::poll_read(
+                        std::pin::Pin::new(&mut this.recv),
+                        context,
+                        &mut read_buffer,
+                    ) {
+                        std::task::Poll::Pending => {
+                            // 等响应帧超时：关闭整条 QUIC 连接，下一次请求会重新握手。
+                            if std::future::Future::poll(this.response_timeout.as_mut(), context)
+                                .is_ready()
+                            {
+                                this.connection
+                                    .close(quinn::VarInt::from_u32(0), b"tcp response timeout");
+                                return std::task::Poll::Ready(Err(std::io::Error::new(
+                                    std::io::ErrorKind::TimedOut,
+                                    "hysteria2 tcp response timeout",
+                                )));
+                            }
+                            return std::task::Poll::Pending;
+                        }
+                        std::task::Poll::Ready(Err(err)) => {
+                            return std::task::Poll::Ready(Err(err))
+                        }
+                        std::task::Poll::Ready(Ok(())) => {
+                            let filled = read_buffer.filled();
+                            if filled.is_empty() {
+                                this.response = ResponseState::Failed(
+                                    "connection closed before tcp response".to_string(),
+                                );
+                                continue;
+                            }
+                            this.response_buffer.extend_from_slice(filled);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -733,6 +843,12 @@ impl tokio::io::AsyncWrite for Hysteria2Stream {
         context: &mut std::task::Context<'_>,
         buffer: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
+        if let ResponseState::Failed(message) = &self.response {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                format!("hysteria2 remote error: {message}"),
+            )));
+        }
         tokio::io::AsyncWrite::poll_write(std::pin::Pin::new(&mut self.send), context, buffer)
     }
 

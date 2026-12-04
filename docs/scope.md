@@ -32,7 +32,7 @@
 
 ## 1.5 已确认决策（2026-12-04，覆盖 §1 的分档）
 
-> **进度（最终，2026-12-04）**：M1~M5（TProxy/DNS/sniff/hysteria2 TCP+UDP）、M6a（DNS DoT/DoH）、M6b（整机替换）、M9（崩溃诊断+守护）、M10（mixed HTTP+SOCKS5）、M12（QUIC SNI 嗅探）、M13（Brutal 拥塞控制 + TLS 会话恢复/0-RTT + 连接复用）全部完成；**iKuai 路由器已运行 CrashCore-Rs**（ShellCrash-Rs 2.2.1 管理），真机验证 DNS/分流/DoH/hysteria2/SOCKS5/UDP/HTTP 代理/QUIC 嗅探正常。M5 阶段 3（Brutal/salamander/0-RTT）与端口跳跃经确认裁剪。代码：github.com/zhemed/CrashCore-Rs (v0.11.2) + ShellCrash-Rs 2.2.x。
+> **进度（最终，2026-12-04）**：M1~M5（TProxy/DNS/sniff/hysteria2 TCP+UDP）、M6a（DNS DoT/DoH）、M6b（整机替换）、M9（崩溃诊断+守护）、M10（mixed HTTP+SOCKS5）、M12（QUIC SNI 嗅探）、M13（Brutal 拥塞控制 + TLS 会话恢复/0-RTT + 连接复用）全部完成；**iKuai 路由器已运行 CrashCore-Rs**（ShellCrash-Rs 2.2.1 管理），真机验证 DNS/分流/DoH/hysteria2/SOCKS5/UDP/HTTP 代理/QUIC 嗅探正常。M5 阶段 3（Brutal/salamander/0-RTT）与端口跳跃经确认裁剪。代码：github.com/zhemed/CrashCore-Rs (v0.11.3) + ShellCrash-Rs 2.2.x。
 
 
 用户决定：**TProxy 全功能 + hysteria2 全功能，其它一律不管。** 档位不再是 L0/L1/L2，按下表执行；§2~§9 里标 L2 / 砍 的项全部不做（除非与这两项直接相关）。§12 的勾选表作废。

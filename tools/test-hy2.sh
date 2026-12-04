@@ -162,7 +162,7 @@ log "1MB 期望 sha256：$EXPECTED_SHA"
 log "== 安装 TPROXY 规则（仅 ccrouter netns） =="
 ip netns exec "$ROUTER_NS" ip rule add fwmark 7892 lookup 100
 ip netns exec "$ROUTER_NS" ip route add local default dev lo table 100
-ip netns exec "$ROUTER_NS" iptables -t mangle -A PREROUTING -i lan1 -p tcp -m multiport --dports 18080 -j TPROXY --on-port 17893 --tproxy-mark 7892
+ip netns exec "$ROUTER_NS" iptables -t mangle -A PREROUTING -i lan1 -p tcp -m multiport --dports 9,18080 -j TPROXY --on-port 17893 --tproxy-mark 7892
 ip netns exec "$ROUTER_NS" iptables -t mangle -A PREROUTING -i lan1 -p udp -m multiport --dports 18081 -j TPROXY --on-port 17893 --tproxy-mark 7892
 
 log "== 生成 crashcore 配置 =="
@@ -273,11 +273,21 @@ else
     fail "hysteria2 UDP 并发（$CONCURRENT/8）"
 fi
 
+# 远端拒绝/不可达：服务端返回 TCP 响应错误时客户端应干净失败（不挂死）
+REMOTE_OUT=$(ip netns exec "$CLI_NS" curl -s -m 10 -o /dev/null -w '%{http_code}' http://10.98.0.1:9/ 2>/dev/null; echo " rc=$?")
+if grep -q "hysteria2 remote error" "$WORK/crashcore.log"; then
+    pass "远端不可达：服务端错误帧被正确解析（$REMOTE_OUT）"
+else
+    fail "远端不可达错误处理（$REMOTE_OUT）"
+fi
+
 # 9) 断线重连：重启服务端后，客户端应丢弃失效的 QUIC 连接并重新握手
 kill "$SB_PID" 2>/dev/null
 sleep 0.3
 "$SB_BIN" run -c "$WORK/server/config.json" >> "$WORK/server/server.log" 2>&1 &
 SB_PID=$!
+sleep 1
+ip netns exec "$CLI_NS" curl -s -m 20 http://10.98.0.1:18080/reconnect-first >/dev/null 2>&1
 sleep 1
 RECONNECT_BODY=$(ip netns exec "$CLI_NS" curl -s -m 30 http://10.98.0.1:18080/reconnect 2>/dev/null)
 AUTH_COUNT=$(grep -c "hysteria2: authenticated" "$WORK/crashcore.log")
@@ -292,7 +302,7 @@ fi
 # 日志确认
 if grep -q "hysteria2: authenticated" "$WORK/crashcore.log" \
     && grep -q "congestion control = brutal (rate=" "$WORK/crashcore.log" \
-    && grep -q "tcp stream to 10.98.0.1:18080 established" "$WORK/crashcore.log" \
+    && grep -q "tcp stream to 10.98.0.1:18080 opened" "$WORK/crashcore.log" \
     && grep -q "udp session .* opened to 10.98.0.1:18081" "$WORK/crashcore.log" \
     && grep -q "inbound connection to 10.98.0.1:18080" "$WORK/server/server.log"; then
     pass "日志确认鉴权 / TCP 流 / UDP 会话 / 服务端转发"

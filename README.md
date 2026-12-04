@@ -251,6 +251,7 @@ docs/scope.md              功能清单、难度评估、里程碑
   **TLS 会话恢复 / 0-RTT**已实现（复用同一份 TLS 配置的会话票据；服务端开启 0-RTT 时生效，
   官方 sing-box 服务端未开启 `Allow0RTT`，此时自动回退完整握手，不影响功能）；
   单个 QUIC 连接复用于所有 TCP/UDP 流，缓存连接失效会自动丢弃并重连一次；
+  TCP 请求头与客户端首包流水线发送（不等服务端响应帧），小请求少一个 RTT；
   salamander 混淆与端口跳跃按用户决定不做。
 - UDP 单条数据报上限 4096 字节（与 hysteria2 协议一致）。
 - DNS 上游支持 `udp`/`tcp`/`tls`(DoT)/`https`(DoH)；DNS 服务器的 `detour`（经代理查询）
