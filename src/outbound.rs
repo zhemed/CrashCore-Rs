@@ -81,6 +81,12 @@ pub enum UdpReturn {
         socket: Arc<UdpSocket>,
         client: SocketAddr,
     },
+    /// SOCKS5 UDP ASSOCIATE：回包前加 SOCKS5 UDP 头（`prefix`）再发给客户端。
+    Framed {
+        socket: Arc<UdpSocket>,
+        client: SocketAddr,
+        prefix: Vec<u8>,
+    },
 }
 
 impl UdpReturn {
@@ -92,6 +98,16 @@ impl UdpReturn {
             UdpReturn::Listener { socket, client } => {
                 socket.send_to(payload, *client).await.map(|_| ())
             }
+            UdpReturn::Framed {
+                socket,
+                client,
+                prefix,
+            } => {
+                let mut framed = Vec::with_capacity(prefix.len() + payload.len());
+                framed.extend_from_slice(prefix);
+                framed.extend_from_slice(payload);
+                socket.send_to(&framed, *client).await.map(|_| ())
+            }
         }
     }
 
@@ -99,6 +115,7 @@ impl UdpReturn {
         match self {
             UdpReturn::Tproxy { client, .. } => *client,
             UdpReturn::Listener { client, .. } => *client,
+            UdpReturn::Framed { client, .. } => *client,
         }
     }
 }

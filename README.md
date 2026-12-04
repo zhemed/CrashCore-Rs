@@ -10,7 +10,7 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 
 | 模块 | 实现 |
 |---|---|
-| 入站 | `tproxy`（TCP + UDP，IPv4，原始目的地址 / `SO_MARK` / UDP 透明写回）、`direct`（DNS 劫持口，TCP+UDP）、`mixed`（SOCKS5 CONNECT，可选用户名密码） |
+| 入站 | `tproxy`（TCP + UDP，IPv4，原始目的地址 / `SO_MARK` / UDP 透明写回）、`direct`（DNS 劫持口，TCP+UDP）、`mixed`（**HTTP 代理 + SOCKS5**，同一端口按首字节分流；HTTP CONNECT/普通 HTTP 转发、SOCKS5 CONNECT/UDP ASSOCIATE，可选用户名密码认证） |
 | 出站 | `hysteria2`（QUIC + h3 鉴权 + TLS + TCP 流转发 + UDP datagram 含分片/重组已完成；Brutal/salamander 进行中，端口跳跃不做）、`direct`、`block`、`selector` |
 | DNS | UDP/TCP/**DoT/DoH** 上游、`fakeip`（分配/反查/TTL 改写）、`hosts`（path + predefined）、`domain`/`domain_suffix`/`domain_keyword`/`domain_regex`、本地 `.srs` 规则集、`ip_accept_any` 地址限制、缓存（`independent_cache`/TTL）、`reverse_mapping`、IPv4-only 策略 |
 | 路由 | `hijack-dns`、`sniff`（TLS SNI / HTTP Host，嗅探字节回填）、`route`/`reject` 动作、`final`（CN 分流由 iptables ipset 负责，内核不参与） |
@@ -34,6 +34,7 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 | M8 | 管理器发行资产切换为 CrashCore-Rs（ShellCrash-Rs 2.1.1） | ✅ 完成 |
 | M9 | 生产稳定性加固：内核守护（退出码/信号记录 + 自动重启）、崩溃诊断（core/信号/panic 日志/健康日志） | ✅ 完成（0.7.2） |
 | M10 | 版本号策略：去掉 sing-box 兼容版本号，`version` 只报告内核自身版本（配合 ShellCrash-Rs 2.2.0） | ✅ 完成（0.8.0） |
+| M11 | `mixed` 入站补齐 HTTP 代理（CONNECT + 普通 HTTP 转发）与 SOCKS5 UDP ASSOCIATE，认证对两种协议生效 | ✅ 完成（0.9.0） |
 
 M2/M3 已在本地 netns（`tools/test-tproxy.sh` 9 项、`tools/test-dns.sh` 12 项全过）与 iKuai arm64 真机验证：
 
@@ -69,7 +70,7 @@ arm64 静态产物 3.2 MB（Go 版 61.6 MB）。
 | 线程数 | 8 | **3** |
 | TCP 入站 | 7893（TProxy，IPv4+IPv6） | 7893（TProxy，TCP+UDP，IPv4） |
 | DNS 入站 | 1053 | 1053（DoH 上游 + fakeip） |
-| SOCKS5 入站 | 7890 | 7890 |
+| mixed 入站（HTTP + SOCKS5） | 7890 | 7890 |
 
 真机验证（LAN 客户端 192.168.1.2）：
 
@@ -89,7 +90,7 @@ arm64 静态产物 3.2 MB（Go 版 61.6 MB）。
 ## 给管理器/SC 的接口契约
 
 内核 CLI、配置子集、版本号语义见 [docs/kernel-interface.md](docs/kernel-interface.md)。
-0.8.0 起内核版本号只报告自身版本（`CrashCore-Rs version 0.8.0`），不再输出 sing-box
+0.8.0 起内核版本号只报告自身版本（`CrashCore-Rs version 0.9.0`），不再输出 sing-box
 兼容版本号；管理器需为 ShellCrash-Rs 2.2.0+。SC 侧适配请先读这份文档。
 
 ## 崩溃诊断与内核守护（0.7.2）
@@ -159,6 +160,10 @@ tools/test-sniff.sh
 # hysteria2 端到端测试：本地起 sing-box 服务端（需 SB_BIN），
 # 覆盖 QUIC/h3 鉴权 / TCP 流 / UDP datagram 分片重组
 SB_BIN=/path/to/sing-box tools/test-hy2.sh
+
+# mixed 入站端到端测试：HTTP CONNECT / 普通 HTTP / SOCKS5 CONNECT /
+# SOCKS5 UDP ASSOCIATE / 用户名密码认证（两种协议）
+tools/test-mixed.sh
 ```
 
 端到端测试拓扑：
@@ -176,7 +181,7 @@ ShellCrash-Rs（`src/core.rs`）对内核的调用：
 | 调用 | 要求 |
 |---|---|
 | `CrashCore -h` | 输出必须包含 `Rust kernel` 字样（管理器据此识别 Rust 内核；官方 Go 内核没有该字样） |
-| `CrashCore version` | 首行 `CrashCore-Rs version 0.8.0`；第二行 `Environment: rust kernel 0.8.0 <target>`（管理器从该行取版本） |
+| `CrashCore version` | 首行 `CrashCore-Rs version 0.9.0`；第二行 `Environment: rust kernel 0.9.0 <target>`（管理器从该行取版本） |
 | `CrashCore format -c <文件>` | 解析用户配置并输出格式化 JSON |
 | `CrashCore check -D <BINDIR> -C <jsons目录>` | 校验合并后的配置目录，失败时 stderr 带出错文件名（`cust_*.json`） |
 | `CrashCore run -D <BINDIR> -C <jsons目录>` | 前台运行，日志含 `error`/`fatal`，响应 SIGTERM 优雅退出 |
@@ -195,7 +200,7 @@ src/outbound.rs            出站：direct / block / selector（hysteria2 占位
 src/net/mod.rs             底层 socket：TProxy / cmsg 原始目的地址 / SO_MARK / 透明写回
 src/inbound/tproxy.rs      tproxy 入站（TCP + UDP 流表）
 src/inbound/direct.rs      direct 入站（DNS 劫持口）
-src/inbound/mixed.rs       mixed 入站（SOCKS5 CONNECT）
+src/inbound/mixed/         mixed 入站（HTTP + SOCKS5，mod/socks5/http/udp）
 src/dns/mod.rs             DNS 服务：规则选择上游、fakeip、hosts、缓存、reverse_mapping
 src/dns/wire.rs            DNS 报文编解码 / TTL 处理
 src/dns/upstream.rs         DoT/DoH/TCP 上游（TLS + HTTP/2 POST）
@@ -223,7 +228,9 @@ docs/scope.md              功能清单、难度评估、里程碑
 - UDP TProxy 暂不处理 IP 分片（IPv4 大包分片）；QUIC/游戏等正常大小的 UDP 包不受影响。
 - sniff 只实现 TCP 的 TLS SNI / HTTP Host；QUIC/UDP 嗅探（以及 SSH/RDP/BitTorrent 等）未实现，
   这类流量按「嗅探不到域名」继续按后续规则/`final` 处理。
-- `mixed`（SOCKS5）入站不做 sniff：SOCKS 请求本身已带目标域名，生产配置下无影响。
+- `mixed` 入站 HTTP 代理每条连接只处理一个请求（转发时带 `Connection: close`），不支持
+  HTTP keep-alive 多请求复用；CONNECT 隧道不受影响。
+- `mixed` 的 SOCKS5 UDP ASSOCIATE 只接受与 TCP 控制连接同 IP 的客户端，不支持 FRAG 分片。
 - 服务端先说话的端口（25/465/587/143/993/110/995）跳过嗅探。
 - hysteria2 已实现 TCP + UDP（含 ≥1.2KB 数据报的分片/重组，QUIC 流量可正常通过）；
   Brutal 拥塞控制、salamander 混淆、0-RTT 尚未实现（阶段 3），端口跳跃按用户决定不做。

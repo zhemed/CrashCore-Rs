@@ -1,23 +1,15 @@
-//! `mixed` 入站的 SOCKS5 部分（CONNECT）。
-//!
-//! 生产配置里 7890 是手动设代理用的 SOCKS5 口；HTTP CONNECT 属于 L1 增补，M2 未做。
-//! 支持：
-//! - 无认证 / 用户名密码认证（`users` 非空时强制认证）；
-//! - CONNECT（IPv4 / 域名 / IPv6 目标）。
-//!
-//! 不支持：UDP ASSOCIATE（返回 command not supported）。
+//! `mixed` 入站的 SOCKS5 部分：CONNECT + UDP ASSOCIATE，支持用户名密码认证。
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 use crate::config;
 use crate::log;
-use crate::net;
 use crate::outbound::Endpoint;
 use crate::router::{ConnMeta, Network, RouteDecision, Router};
 
@@ -27,75 +19,45 @@ const METHOD_NO_AUTH: u8 = 0x00;
 const METHOD_USER_PASS: u8 = 0x02;
 const METHOD_NO_ACCEPTABLE: u8 = 0xFF;
 const CMD_CONNECT: u8 = 0x01;
+const CMD_UDP_ASSOCIATE: u8 = 0x03;
 
-const REPLY_SUCCEEDED: u8 = 0x00;
-const REPLY_NOT_ALLOWED: u8 = 0x02;
-const REPLY_HOST_UNREACHABLE: u8 = 0x04;
-const REPLY_CMD_NOT_SUPPORTED: u8 = 0x07;
-const REPLY_ADDR_NOT_SUPPORTED: u8 = 0x08;
+pub(super) const REPLY_SUCCEEDED: u8 = 0x00;
+pub(super) const REPLY_NOT_ALLOWED: u8 = 0x02;
+pub(super) const REPLY_HOST_UNREACHABLE: u8 = 0x04;
+pub(super) const REPLY_CMD_NOT_SUPPORTED: u8 = 0x07;
+pub(super) const REPLY_ADDR_NOT_SUPPORTED: u8 = 0x08;
 
-pub fn start(
-    router: Arc<Router>,
-    options: &config::Inbound,
-) -> Result<Vec<tokio::task::JoinHandle<()>>> {
-    let listen = SocketAddr::new(options.listen_ip()?, options.listen_port);
-    let tag = options.tag.clone();
-    let users = options.users.clone();
-    let listener = net::create_tcp_listener(listen, false)
-        .with_context(|| format!("create mixed tcp listener at {listen}"))?;
-    let listener = tokio::net::TcpListener::from_std(listener)?;
-    log::info(&format!(
-        "mixed inbound[{tag}]: socks5 server started at {listen}"
-    ));
-    Ok(vec![tokio::spawn(serve_tcp(router, tag, listener, users))])
-}
-
-async fn serve_tcp(
-    router: Arc<Router>,
-    tag: String,
-    listener: tokio::net::TcpListener,
-    users: Vec<config::InboundUser>,
-) {
-    let mut failures: u32 = 0;
-    loop {
-        match listener.accept().await {
-            Ok((stream, peer)) => {
-                failures = 0;
-                let users = users.clone();
-                let router = router.clone();
-                let tag = tag.clone();
-                tokio::spawn(async move {
-                    if let Err(err) = handle_socks5(router, tag, stream, peer, users).await {
-                        log::debug(&format!("socks5 connection from {peer} closed: {err:#}"));
-                    }
-                });
-            }
-            Err(err) => {
-                failures += 1;
-                log::error(&format!("mixed inbound tcp accept failed: {err}"));
-                if failures > 32 {
-                    log::error("mixed inbound: too many accept failures, listener stopped");
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        }
-    }
-}
-
-async fn write_reply(stream: &mut TcpStream, reply: u8) -> io::Result<()> {
-    let response = [SOCKS_VERSION, reply, 0x00, 0x01, 0, 0, 0, 0, 0, 0];
-    stream.write_all(&response).await
-}
-
-async fn handle_socks5(
+pub async fn handle(
     router: Arc<Router>,
     tag: String,
     mut stream: TcpStream,
     peer: SocketAddr,
     users: Vec<config::InboundUser>,
 ) -> Result<()> {
-    // --- 握手 ---
+    authenticate(&mut stream, &users).await?;
+
+    // --- 请求 ---
+    let mut request = [0u8; 4];
+    stream.read_exact(&mut request).await?;
+    if request[0] != SOCKS_VERSION {
+        bail!("unsupported socks version {}", request[0]);
+    }
+    match request[1] {
+        CMD_CONNECT => handle_connect(router, tag, stream, peer, request[3]).await,
+        CMD_UDP_ASSOCIATE => super::udp::associate(router, tag, stream, peer).await,
+        other => {
+            write_reply(
+                &mut stream,
+                REPLY_CMD_NOT_SUPPORTED,
+                SocketAddr::from(([0, 0, 0, 0], 0)),
+            )
+            .await?;
+            bail!("unsupported socks command {other}");
+        }
+    }
+}
+
+async fn authenticate(stream: &mut TcpStream, users: &[config::InboundUser]) -> Result<()> {
     let mut header = [0u8; 2];
     stream.read_exact(&mut header).await?;
     if header[0] != SOCKS_VERSION {
@@ -144,18 +106,17 @@ async fn handle_socks5(
         }
         stream.write_all(&[SOCKS_VERSION, METHOD_NO_AUTH]).await?;
     }
+    Ok(())
+}
 
-    // --- 请求 ---
-    let mut request = [0u8; 4];
-    stream.read_exact(&mut request).await?;
-    if request[0] != SOCKS_VERSION {
-        bail!("unsupported socks version {}", request[0]);
-    }
-    if request[1] != CMD_CONNECT {
-        write_reply(&mut stream, REPLY_CMD_NOT_SUPPORTED).await?;
-        bail!("unsupported socks command {}", request[1]);
-    }
-    let destination = match request[3] {
+async fn handle_connect(
+    router: Arc<Router>,
+    tag: String,
+    mut stream: TcpStream,
+    peer: SocketAddr,
+    address_type: u8,
+) -> Result<()> {
+    let destination = match address_type {
         0x01 => {
             let mut address = [0u8; 4];
             stream.read_exact(&mut address).await?;
@@ -177,7 +138,12 @@ async fn handle_socks5(
             Endpoint::Domain(String::from_utf8_lossy(&host).to_string(), port)
         }
         other => {
-            write_reply(&mut stream, REPLY_ADDR_NOT_SUPPORTED).await?;
+            write_reply(
+                &mut stream,
+                REPLY_ADDR_NOT_SUPPORTED,
+                SocketAddr::from(([0, 0, 0, 0], 0)),
+            )
+            .await?;
             bail!("unsupported socks address type {other}");
         }
     };
@@ -197,11 +163,21 @@ async fn handle_socks5(
     let outbound = match router.decide(&meta) {
         RouteDecision::Route(outbound) => outbound,
         RouteDecision::Reject => {
-            write_reply(&mut stream, REPLY_NOT_ALLOWED).await?;
+            write_reply(
+                &mut stream,
+                REPLY_NOT_ALLOWED,
+                SocketAddr::from(([0, 0, 0, 0], 0)),
+            )
+            .await?;
             bail!("destination {destination} rejected by route");
         }
         RouteDecision::HijackDns => {
-            write_reply(&mut stream, REPLY_NOT_ALLOWED).await?;
+            write_reply(
+                &mut stream,
+                REPLY_NOT_ALLOWED,
+                SocketAddr::from(([0, 0, 0, 0], 0)),
+            )
+            .await?;
             bail!("hijack-dns is not supported on socks5 inbound");
         }
     };
@@ -210,16 +186,56 @@ async fn handle_socks5(
     let mut upstream = match outbound.dial_tcp(&destination, &resolver).await {
         Ok(upstream) => upstream,
         Err(err) => {
-            write_reply(&mut stream, REPLY_HOST_UNREACHABLE).await?;
+            write_reply(
+                &mut stream,
+                REPLY_HOST_UNREACHABLE,
+                SocketAddr::from(([0, 0, 0, 0], 0)),
+            )
+            .await?;
             return Err(err.context("socks5 outbound connection failed"));
         }
     };
-    write_reply(&mut stream, REPLY_SUCCEEDED).await?;
+    write_reply(
+        &mut stream,
+        REPLY_SUCCEEDED,
+        SocketAddr::from(([0, 0, 0, 0], 0)),
+    )
+    .await?;
     log::info(&format!(
         "inbound connection from {peer} to {destination} using inbound[{tag}] (socks5)"
     ));
     let _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream).await;
     Ok(())
+}
+
+pub(super) async fn write_reply(
+    stream: &mut TcpStream,
+    reply: u8,
+    bind: SocketAddr,
+) -> io::Result<()> {
+    write_reply_addr(stream, reply, bind).await
+}
+
+/// 按地址类型编码 SOCKS5 应答（CONNECT 与 UDP ASSOCIATE 共用）。
+pub(super) async fn write_reply_addr(
+    stream: &mut TcpStream,
+    reply: u8,
+    bind: SocketAddr,
+) -> io::Result<()> {
+    let mut response = vec![SOCKS_VERSION, reply, 0x00];
+    match bind {
+        SocketAddr::V4(address) => {
+            response.push(0x01);
+            response.extend_from_slice(&address.ip().octets());
+            response.extend_from_slice(&address.port().to_be_bytes());
+        }
+        SocketAddr::V6(address) => {
+            response.push(0x04);
+            response.extend_from_slice(&address.ip().octets());
+            response.extend_from_slice(&address.port().to_be_bytes());
+        }
+    }
+    stream.write_all(&response).await
 }
 
 async fn read_port(stream: &mut TcpStream) -> io::Result<u16> {

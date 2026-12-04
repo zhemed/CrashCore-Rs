@@ -17,6 +17,8 @@ CLI_NS=cccli
 ROUTER_NS=ccrouter
 PASS=0
 FAIL=0
+# 供 cleanup 使用；未确定前为空，避免 set -u 下 trap 报错
+WAN_IF=""
 
 log() { printf '%s\n' "$*"; }
 pass() { PASS=$((PASS + 1)); log "  PASS  $*"; }
@@ -29,7 +31,7 @@ cleanup() {
     [ -n "${SERVER_PID:-}" ] && kill "$SERVER_PID" 2>/dev/null
     iptables -D FORWARD -s 10.98.0.0/24 -j ACCEPT 2>/dev/null
     iptables -D FORWARD -d 10.98.0.0/24 -j ACCEPT 2>/dev/null
-    iptables -t nat -D POSTROUTING -s 10.98.0.0/24 -o "$WAN_IF" -j MASQUERADE 2>/dev/null
+    [ -n "$WAN_IF" ] && iptables -t nat -D POSTROUTING -s 10.98.0.0/24 -o "$WAN_IF" -j MASQUERADE 2>/dev/null
     ip netns del "$CLI_NS" 2>/dev/null
     ip netns del "$ROUTER_NS" 2>/dev/null
     ip link del wan0 2>/dev/null

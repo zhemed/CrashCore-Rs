@@ -86,9 +86,9 @@
 | C1 | `tproxy` **TCP**（透明代理，IPv4） | ✅ 7893，局域网主链路 | L0 | M | 不能上网 |
 | C2 | `tproxy` **UDP**（含 UDP NAT/会话/超时） | ✅ 7893，iptables 有对应 TPROXY 规则 | L1 | L | UDP 不通代理（游戏/语音/QUIC），需要同步改防火墙，否则 UDP 直接黑洞 |
 | C3 | `direct`（DNS 劫持口，UDP+TCP） | ✅ 1053 | L0 | M | 局域网 DNS 全挂 |
-| C4 | `mixed` 的 **SOCKS5** 部分 | ✅ 7890 | L0 | M | 手动设代理的客户端不可用 |
-| C5 | `mixed` 的 **HTTP CONNECT** 部分 | ✅ 7890 | L1 | M | 只能用 SOCKS5 |
-| C6 | `mixed` 用户名密码认证 | 🟡 可选 | L1 | S | 认证功能失效 |
+| C4 | `mixed` 的 **SOCKS5** 部分（CONNECT + UDP ASSOCIATE） | ✅ 7890 | L0 | M | 手动设代理的客户端不可用 |
+| C5 | `mixed` 的 **HTTP 代理**部分（CONNECT + 普通 HTTP 转发） | ✅ 7890 | L1 | M | 只能用 SOCKS5 |
+| C6 | `mixed` 用户名密码认证（HTTP Basic + SOCKS5，已实现） | ✅ | L1 | S | 认证功能失效 |
 | C7 | 独立 `socks` / `http` 入站 | 🟡 | L2 | M | 兼容老配置 |
 | C8 | `redirect` 入站（NAT REDIRECT 模式） | ⬜ 项目无此模式 | 砍 | M | — |
 | C9 | `tun` 入站（本机流量接管） | ⬜ 项目明确不做 | 砍 | XL | — |

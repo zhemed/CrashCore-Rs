@@ -3,19 +3,19 @@
 本文档面向负责 ShellCrash-Rs（下文简称 SC）等管理器的同学，说明 CrashCore-Rs（Rust 内核，
 下文简称内核）对外暴露的接口与版本约定。
 
-> **2026-12-04 已按"方案 2"切换**（见第 5 节）：内核 0.8.0 不再输出 sing-box 兼容版本号，
+> **2026-12-04 已按"方案 2"切换**（见第 5 节）：内核 0.8.0 起不再输出 sing-box 兼容版本号，
 > 只报告自身版本；管理器需 ShellCrash-Rs 2.2.0+。`1.13.18` 仅作为**配置格式参考版本**保留在
 > 文档/测试里，不再出现在任何版本输出中。
 
-- 内核仓库：<https://github.com/zhemed/CrashCore-Rs>（当前 tag `v0.8.0`）
+- 内核仓库：<https://github.com/zhemed/CrashCore-Rs>（当前 tag `v0.9.0`）
 - 管理器参考实现：<https://github.com/zhemed/ShellCrash-Rs>（当前 2.2.0，已完整适配本内核）
-- 内核版本：`0.8.0`；配置格式参考：sing-box `1.13.18` 子集（仅文档语义，不对外输出）
+- 内核版本：`0.9.0`；配置格式参考：sing-box `1.13.18` 子集（仅文档语义，不对外输出）
 
 ## 1. 版本号说明
 
 | 版本号 | 含义 | 出现位置 |
 |---|---|---|
-| `0.8.0` | **内核自身版本**（CrashCore-Rs），唯一对外版本号 | `CrashCore version` 首行 `CrashCore-Rs version 0.8.0`、第二行 `Environment: rust kernel 0.8.0 …`；`-h` 首行含 `Rust kernel`；SC 配置里的 `core_v` |
+| `0.9.0` | **内核自身版本**（CrashCore-Rs），唯一对外版本号 | `CrashCore version` 首行 `CrashCore-Rs version 0.9.0`、第二行 `Environment: rust kernel 0.9.0 …`；`-h` 首行含 `Rust kernel`；SC 配置里的 `core_v` |
 | `2.2.0` | **SC 管理器版本**，与内核版本无关 | SC 二进制 `crash -v`、`$CRASHDIR/version` |
 | `1.13.18` | 仅作为**配置格式参考**（字段/语义对齐的上游版本），**不输出、不比较** | 文档、测试样本、代码注释 |
 
@@ -55,7 +55,7 @@ CrashCore -h / --help
 
 | 配置块 | 支持范围 | SC 侧注意事项 |
 |---|---|---|
-| 入站 | `tproxy`（TCP+UDP）、`direct`（DNS 劫持口）、`mixed`（SOCKS5 CONNECT） | `listen` 必须是 `0.0.0.0`（**IPv4-only，不接受 `::`**） |
+| 入站 | `tproxy`（TCP+UDP）、`direct`（DNS 劫持口）、`mixed`（HTTP 代理 + SOCKS5：HTTP CONNECT/普通 HTTP 转发、SOCKS5 CONNECT/UDP ASSOCIATE） | `listen` 必须是 `0.0.0.0`（**IPv4-only，不接受 `::`**）；`users` 对 HTTP Basic 与 SOCKS5 用户名密码都生效 |
 | 出站 | `hysteria2`、`direct`、`block`、`selector` | `hysteria2` 必须 `tls.enabled=true`；`server` 可域名（用 `domain_resolver` 解析） |
 | DNS 服务器 | `udp`、`tcp`、`tls`(DoT)、`https`(DoH)、`hosts`、`fakeip` | `udp` 的 `server` 必须是 IP；DoT/DoH 的 `server` 可域名，用 `domain_resolver` 解析；`hosts` 支持 `path`/`predefined` |
 | DNS 策略 | `ipv4_only`（推荐）/`prefer_ipv4` | IPv4-only 内核建议 `ipv4_only`；AAAA 查询返回空 |
@@ -85,7 +85,7 @@ CrashCore -h / --help
   - 每 10 分钟输出 `health: rss=… threads=… fds=…` 健康日志。
   - 建议 SC 启动内核时设置 `ulimit -c unlimited` 并传 `CRASHCORE_CRASH_LOG`，
     这样出问题能拿到 `/tmp/coredump/CrashCore` + 崩溃日志（core 需与内核版本匹配，
-    仓库 tag `v0.8.0` 提供对应二进制）。
+    仓库 tag `v0.9.0` 提供对应二进制）。
 
 ## 5. 版本号方案（已选方案 2 并实施）
 
@@ -98,15 +98,15 @@ CrashCore -h / --help
 
 ```
 $ CrashCore version
-CrashCore-Rs version 0.8.0
+CrashCore-Rs version 0.9.0
 
-Environment: rust kernel 0.8.0 aarch64-linux
+Environment: rust kernel 0.9.0 aarch64-linux
 Tags: with_hysteria2,with_tproxy,with_fakeip,with_srs,with_sniff
 CGO: disabled
 ```
 
 - `-h` 首行：`CrashCore-Rs (Rust kernel) — 兼容 sing-box 配置子集的内核`（保留 `Rust kernel` 标识）；
-- 启动日志：`CrashCore-Rs 0.8.0 starting, N inbound(s), M outbound(s)`；
+- 启动日志：`CrashCore-Rs 0.9.0 starting, N inbound(s), M outbound(s)`；
 - 旧 SC（≤2.1.2）读不到第三个字段 → `core_v` 为空、更新菜单显示"未知"，服务启停不受影响；
   且旧 SC 的 `-h` 校验要求 `sing-box` 字样，新内核下会拒装——因此**必须 SC 先升级到 2.2.0，
   再更新内核**（SC 2.2.0 同时兼容新旧内核）；
@@ -116,11 +116,12 @@ CGO: disabled
 
 ```sh
 # 单元测试
-cargo test                 # 73 项
+cargo test                 # 80 项
 # 端到端（需 root / iptables / netns）
 tools/test-tproxy.sh       # 9 项：TProxy TCP+UDP、SO_MARK、透明写回
 tools/test-dns.sh          # 12 项：fakeip/hosts/.srs/缓存/DoH 等
 tools/test-sniff.sh        # 10 项：TLS SNI / HTTP Host
+tools/test-mixed.sh        # 17 项：HTTP CONNECT/普通 HTTP、SOCKS5 CONNECT/UDP ASSOCIATE、认证
 SB_BIN=/path/to/sing-box tools/test-hy2.sh   # 8 项：hysteria2 TCP/UDP/分片
 ```
 
@@ -133,7 +134,7 @@ SB_BIN=/path/to/sing-box tools/test-hy2.sh   # 8 项：hysteria2 TCP/UDP/分片
 - IPv4-only：不监听 IPv6、不返回 AAAA；SC 生成 `listen: "::"`、`prefer_ipv4` +
   `inet6_range`、`remote` 规则集会直接校验失败/行为不符（这正是 SC 2.1.2 里
   `core_flavor` 自动探测要处理的事）；
-- `mixed` 入站只有 SOCKS5 CONNECT，没有 UDP ASSOCIATE 与 HTTP 代理；
+- `mixed` 入站（0.9.0 起）：HTTP 代理每条连接只处理一个请求（带 `Connection: close`），SOCKS5 UDP ASSOCIATE 不支持 FRAG 分片、只接受同 IP 客户端；
 - 出站只有 `hysteria2` 一种代理协议（不支持 ss/vmess/trojan 等）；
 - hysteria2 不支持端口跳跃、obfs、0-RTT（生产节点未启用，经确认不做）；
 - DNS 服务器 `detour`（经代理查询）不支持；`tls`/`https` 证书校验走内置 webpki 根，

@@ -1,0 +1,102 @@
+//! `mixed` 入站：同一端口按首字节分流 SOCKS5 与 HTTP 代理（对齐官方 sing-box）。
+//!
+//! - SOCKS5：CONNECT（IPv4 / IPv6 / 域名）、UDP ASSOCIATE（RFC 1928）；
+//! - HTTP：CONNECT 隧道、绝对 URI 的普通 HTTP 转发，支持 Basic 认证；
+//! - `users` 非空时两种协议都强制用户名密码认证；配置字段/端口/tag 不变。
+//!
+//! 分流规则：连接首字节 `0x05` 走 SOCKS5，否则按 HTTP 代理处理。
+
+pub(crate) mod http;
+pub(crate) mod socks5;
+pub(crate) mod udp;
+
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+
+use anyhow::{Context, Result};
+use tokio::net::TcpStream;
+
+use crate::config;
+use crate::log;
+use crate::net;
+use crate::outbound::Endpoint;
+use crate::router::Router;
+
+const SOCKS_VERSION: u8 = 0x05;
+
+pub fn start(
+    router: Arc<Router>,
+    options: &config::Inbound,
+) -> Result<Vec<tokio::task::JoinHandle<()>>> {
+    let listen = SocketAddr::new(options.listen_ip()?, options.listen_port);
+    let tag = options.tag.clone();
+    let users = options.users.clone();
+    let listener = net::create_tcp_listener(listen, false)
+        .with_context(|| format!("create mixed tcp listener at {listen}"))?;
+    let listener = tokio::net::TcpListener::from_std(listener)?;
+    log::info(&format!(
+        "mixed inbound[{tag}]: http + socks5 server started at {listen}"
+    ));
+    Ok(vec![tokio::spawn(serve_tcp(router, tag, listener, users))])
+}
+
+async fn serve_tcp(
+    router: Arc<Router>,
+    tag: String,
+    listener: tokio::net::TcpListener,
+    users: Vec<config::InboundUser>,
+) {
+    let mut failures: u32 = 0;
+    loop {
+        match listener.accept().await {
+            Ok((stream, peer)) => {
+                failures = 0;
+                let users = users.clone();
+                let router = router.clone();
+                let tag = tag.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = handle_connection(router, tag, stream, peer, users).await {
+                        log::debug(&format!("mixed connection from {peer} closed: {err:#}"));
+                    }
+                });
+            }
+            Err(err) => {
+                failures += 1;
+                log::error(&format!("mixed inbound tcp accept failed: {err}"));
+                if failures > 32 {
+                    log::error("mixed inbound: too many accept failures, listener stopped");
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        }
+    }
+}
+
+async fn handle_connection(
+    router: Arc<Router>,
+    tag: String,
+    stream: TcpStream,
+    peer: SocketAddr,
+    users: Vec<config::InboundUser>,
+) -> Result<()> {
+    // 用 peek 分流，不消费首字节：0x05 = SOCKS5，否则按 HTTP（方法首字母）处理。
+    let mut first = [0u8; 1];
+    let read = stream.peek(&mut first).await?;
+    if read == 0 {
+        return Ok(());
+    }
+    if first[0] == SOCKS_VERSION {
+        socks5::handle(router, tag, stream, peer, users).await
+    } else {
+        http::handle(router, tag, stream, peer, users).await
+    }
+}
+
+/// 域名 / IP 字符串 + 端口 → 目标端点（IP 优先按 IP 处理）。
+pub(crate) fn endpoint_from_host(host: &str, port: u16) -> Endpoint {
+    match host.parse::<IpAddr>() {
+        Ok(ip) => Endpoint::Ip(SocketAddr::new(ip, port)),
+        Err(_) => Endpoint::Domain(host.to_string(), port),
+    }
+}
