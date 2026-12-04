@@ -239,9 +239,9 @@ docs/scope.md              功能清单、难度评估、里程碑
 - sniff 已实现 TCP 的 TLS SNI / HTTP Host 与 UDP 的 QUIC SNI（QUIC v1/v2/draft-29，
   ClientHello 跨多个 Initial 包也能重组）；SSH/RDP/BitTorrent/STUN 等其它嗅探器未实现，
   这类流量按「嗅探不到域名」继续按后续规则/`final` 处理。
-- QUIC 嗅探到 SNI 后，若原始目标是 fake-ip 段内的地址（例如内核重启后 DNS 映射丢失、
-  客户端仍缓存 28.0.0.x），会把出站目标覆盖为嗅探出的域名，避免把 fake IP 发给代理；
-  非 fake-ip 的真实 IP 目标不会改写。
+- 嗅探到域名后，若原始目标是 fake-ip 段内的地址（例如内核重启后 DNS 映射丢失、
+  客户端仍缓存 28.0.0.x），会把出站目标覆盖为嗅探出的域名，避免把 fake IP 发给代理
+  （TCP 用 TLS SNI / HTTP Host，UDP 用 QUIC SNI）；非 fake-ip 的真实 IP 目标不会改写。
 - `mixed` 入站 HTTP 代理每条连接只处理一个请求（转发时带 `Connection: close`），不支持
   HTTP keep-alive 多请求复用；CONNECT 隧道不受影响。
 - `mixed` 的 SOCKS5 UDP ASSOCIATE 只接受与 TCP 控制连接同 IP 的客户端，不支持 FRAG 分片。

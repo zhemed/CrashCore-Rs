@@ -507,7 +507,7 @@ impl Hysteria2Client {
             let connection = self.connection(resolver).await?;
             match self.dial_tcp_on(&connection, destination).await {
                 Ok(stream) => return Ok(stream),
-                Err(err) if attempt == 0 => {
+                Err(err) if attempt == 0 && !is_remote_error(&err) => {
                     log::warn(&format!(
                         "hysteria2: tcp stream to {destination} failed ({err:#}), reconnecting"
                     ));
@@ -545,7 +545,10 @@ impl Hysteria2Client {
         .context("hysteria2: tcp response timeout")?
         .context("hysteria2: read tcp response")?;
         if !response.ok {
-            bail!("hysteria2 remote error: {}", response.message);
+            return Err(RemoteError {
+                message: response.message,
+            }
+            .into());
         }
         log::debug(&format!(
             "hysteria2: tcp stream to {destination} established"
@@ -555,6 +558,25 @@ impl Hysteria2Client {
             recv: response_stream,
         })
     }
+}
+
+/// 远端应用层错误（服务端返回 TCP 响应帧错误，如目标不可达/超时）。
+/// 这类错误重连也没用，不能触发连接级重试。
+#[derive(Debug)]
+struct RemoteError {
+    message: String,
+}
+
+impl std::fmt::Display for RemoteError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "hysteria2 remote error: {}", self.message)
+    }
+}
+
+impl std::error::Error for RemoteError {}
+
+fn is_remote_error(error: &anyhow::Error) -> bool {
+    error.root_cause().is::<RemoteError>()
 }
 
 struct AuthResult {
