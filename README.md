@@ -32,6 +32,7 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 | M6a | DNS 上游补齐 TCP/DoT/DoH（生产管理器实际用 DoH 的 alidns，行为等价必需） | ✅ 完成 |
 | M6b | 整机替换 Go 内核：管理器配置改动、真机切换、性能与内存对比 | ✅ 完成 |
 | M8 | 管理器发行资产切换为 CrashCore-Rs（ShellCrash-Rs 2.1.1） | ✅ 完成 |
+| M9 | 生产稳定性加固：内核守护（退出码/信号记录 + 自动重启）、崩溃诊断（core/信号/panic 日志/健康日志） | ✅ 完成（0.7.2） |
 
 M2/M3 已在本地 netns（`tools/test-tproxy.sh` 9 项、`tools/test-dns.sh` 12 项全过）与 iKuai arm64 真机验证：
 
@@ -83,6 +84,31 @@ arm64 静态产物 3.2 MB（Go 版 61.6 MB）。
 把 `crash.old` 覆盖回 `/usr/share/ShellCrash/crash`、`CrashCore-go.tar.gz` 覆盖回
 `/usr/share/ShellCrash/CrashCore.tar.gz`，删除 `/tmp/ShellCrash/CrashCore`，执行
 `/usr/share/ShellCrash/crash -s restart` 即可（管理器会自动切回官方内核配置分支）。
+
+## 崩溃诊断与内核守护（0.7.2）
+
+2026-12-04 生产环境出现过一次内核**静默退出**：`CrashCore.log` 停在一条普通 INFO 行，
+没有 panic、没有 OOM、没有 dmesg、没有 core（当时 `exception-trace=0`、`ulimit -c=0`、
+管理器也没有守护进程），因此事后无法还原具体原因。为避免再次"无现场、长时间断网"，已加固：
+
+内核侧（0.7.2）：
+
+- 启动时尽量打开 core dump（`RLIMIT_CORE` 提到硬上限）、打开内核
+  `/proc/sys/debug/exception-trace`（段错误会进 dmesg）；
+- 致命信号（SEGV/BUS/ILL/FPE/ABRT/SYS）写入 `$TMPDIR/CrashCore-crash.log` 后按原信号终止；
+- panic hook 把 panic 消息写入同一崩溃日志（同时保留 stderr 输出）；
+- 每 10 分钟输出 `health: rss=... threads=... fds=...` 健康日志，便于回溯资源趋势。
+
+管理器侧（ShellCrash-Rs 2.1.2）：
+
+- 内核由 `kernel-supervisor.sh` 守护启动：每次退出的退出码/信号记录到
+  `$TMPDIR/CrashCore-exit.log`，非管理器停止时 **3 秒后自动重启**（连续崩溃 20 次后放慢到 15 秒）；
+- 实测：`kill -SEGV` → `rc=139 signal=11` + core dumped + 3 秒自动恢复；
+  `kill -KILL` → `rc=137 signal=9` + 自动恢复；`crash -s stop` 正常结束守护进程不再拉起。
+
+下次再出现异常退出，保留以下文件即可离线定位：
+`/tmp/ShellCrash/CrashCore-exit.log`、`CrashCore-crash.log`、`/tmp/coredump/CrashCore`
+（core 需与对应版本内核二进制匹配，仓库 tag 可提供）。
 
 ## 构建（本地编译，不使用 GitHub CI）
 

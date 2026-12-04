@@ -74,9 +74,23 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
+/// 周期健康日志：RSS / 线程 / fd 趋势，崩溃后可回溯资源变化。
+fn spawn_health_logger() {
+    tokio::spawn(async {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
+        interval.tick().await;
+        loop {
+            interval.tick().await;
+            log::info(&format!("health: {}", crate::crash::health_snapshot()));
+        }
+    });
+}
+
 /// `run` 命令入口：初始化日志、校验配置、启动入站、等待退出。
 pub async fn run(config: config::Config) -> Result<()> {
     log::init(&config.log.level, config.log.timestamp);
+    crate::crash::init();
+    spawn_health_logger();
     let mut app = App::build(config)?;
     log::info(&format!(
         "sing-box {VERSION} (rust kernel {KERNEL_VERSION}) starting, {} inbound(s), {} outbound(s)",

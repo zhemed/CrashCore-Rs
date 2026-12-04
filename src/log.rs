@@ -23,6 +23,12 @@ pub fn init(level: &str, timestamp: bool) {
     TIMESTAMP.store(timestamp, Ordering::Relaxed);
 }
 
+/// 当前时间戳（与日志行同格式），供崩溃日志等场景复用。
+pub fn timestamp() -> String {
+    let now = chrono::Local::now();
+    format!("{} {}", now.format("%z"), now.format("%Y-%m-%d %H:%M:%S"))
+}
+
 fn emit(level: u8, name: &str, message: &str) {
     if level < LEVEL.load(Ordering::Relaxed) {
         return;
