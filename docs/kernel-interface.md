@@ -7,15 +7,15 @@
 > 只报告自身版本；管理器需 ShellCrash-Rs 2.2.0+。`1.13.18` 仅作为**配置格式参考版本**保留在
 > 文档/测试里，不再出现在任何版本输出中。
 
-- 内核仓库：<https://github.com/zhemed/CrashCore-Rs>（当前 tag `v0.9.0`）
+- 内核仓库：<https://github.com/zhemed/CrashCore-Rs>（当前 tag `v0.10.0`）
 - 管理器参考实现：<https://github.com/zhemed/ShellCrash-Rs>（当前 2.2.0，已完整适配本内核）
-- 内核版本：`0.9.0`；配置格式参考：sing-box `1.13.18` 子集（仅文档语义，不对外输出）
+- 内核版本：`0.10.0`；配置格式参考：sing-box `1.13.18` 子集（仅文档语义，不对外输出）
 
 ## 1. 版本号说明
 
 | 版本号 | 含义 | 出现位置 |
 |---|---|---|
-| `0.9.0` | **内核自身版本**（CrashCore-Rs），唯一对外版本号 | `CrashCore version` 首行 `CrashCore-Rs version 0.9.0`、第二行 `Environment: rust kernel 0.9.0 …`；`-h` 首行含 `Rust kernel`；SC 配置里的 `core_v` |
+| `0.10.0` | **内核自身版本**（CrashCore-Rs），唯一对外版本号 | `CrashCore version` 首行 `CrashCore-Rs version 0.10.0`、第二行 `Environment: rust kernel 0.10.0 …`；`-h` 首行含 `Rust kernel`；SC 配置里的 `core_v` |
 | `2.2.0` | **SC 管理器版本**，与内核版本无关 | SC 二进制 `crash -v`、`$CRASHDIR/version` |
 | `1.13.18` | 仅作为**配置格式参考**（字段/语义对齐的上游版本），**不输出、不比较** | 文档、测试样本、代码注释 |
 
@@ -62,7 +62,7 @@ CrashCore -h / --help
 | fakeip | 仅 `inet4_range` | **不要写 `inet6_range`**（内核会忽略，但没必要） |
 | DNS 规则 | `domain`/`domain_suffix`/`domain_keyword`/`domain_regex`/`query_type`/`rule_set`/`inbound`/`ip_accept_any`/`rewrite_ttl`/`strategy`/`disable_cache`/`server`/`action` | 规则里的 `rewrite_ttl` 会生效（生产 fakeip 规则用 `rewrite_ttl:1`，避免客户端缓存旧 fake IP） |
 | DNS detour | 不支持（会记 warning 后直连查询） | SC 若想 DNS 走代理，目前做不到；fakeip 模式下 A/AAAA 基本不走 upstream，影响小 |
-| 路由规则 | `inbound`/`domain`/`domain_suffix`/`domain_keyword`/`domain_regex`/`ip_cidr`/`rule_set`/`protocol`/`sniffer`/`port`/`network` + action `hijack-dns`/`sniff`/`route`/`reject` | `rule_set` 只支持**本地 binary .srs**，不支持 remote URL |
+| 路由规则 | `inbound`/`domain`/`domain_suffix`/`domain_keyword`/`domain_regex`/`ip_cidr`/`rule_set`/`protocol`/`sniffer`/`port`/`network` + action `hijack-dns`/`sniff`/`route`/`reject` | `rule_set` 只支持**本地 binary .srs**，不支持 remote URL；`sniff` 对 TCP 嗅 TLS/HTTP、对 UDP 嗅 QUIC（`sniffer: ["quic"]` 或默认） |
 | 其他 | `log`、`route.final`/`default_mark`/`default_domain_resolver`、`certificate`（接受但不读取，内核用内置 webpki 根） | 未知顶层字段会被忽略；未知枚举值会报错 |
 
 **参考写法**：SC 2.1.2 的 `src/singbox/modify.rs` 里 `build_inbounds` / `build_dns` /
@@ -85,7 +85,7 @@ CrashCore -h / --help
   - 每 10 分钟输出 `health: rss=… threads=… fds=…` 健康日志。
   - 建议 SC 启动内核时设置 `ulimit -c unlimited` 并传 `CRASHCORE_CRASH_LOG`，
     这样出问题能拿到 `/tmp/coredump/CrashCore` + 崩溃日志（core 需与内核版本匹配，
-    仓库 tag `v0.9.0` 提供对应二进制）。
+    仓库 tag `v0.10.0` 提供对应二进制）。
 
 ## 5. 版本号方案（已选方案 2 并实施）
 
@@ -98,15 +98,15 @@ CrashCore -h / --help
 
 ```
 $ CrashCore version
-CrashCore-Rs version 0.9.0
+CrashCore-Rs version 0.10.0
 
-Environment: rust kernel 0.9.0 aarch64-linux
+Environment: rust kernel 0.10.0 aarch64-linux
 Tags: with_hysteria2,with_tproxy,with_fakeip,with_srs,with_sniff
 CGO: disabled
 ```
 
 - `-h` 首行：`CrashCore-Rs (Rust kernel) — 兼容 sing-box 配置子集的内核`（保留 `Rust kernel` 标识）；
-- 启动日志：`CrashCore-Rs 0.9.0 starting, N inbound(s), M outbound(s)`；
+- 启动日志：`CrashCore-Rs 0.10.0 starting, N inbound(s), M outbound(s)`；
 - 旧 SC（≤2.1.2）读不到第三个字段 → `core_v` 为空、更新菜单显示"未知"，服务启停不受影响；
   且旧 SC 的 `-h` 校验要求 `sing-box` 字样，新内核下会拒装——因此**必须 SC 先升级到 2.2.0，
   再更新内核**（SC 2.2.0 同时兼容新旧内核）；
@@ -116,12 +116,13 @@ CGO: disabled
 
 ```sh
 # 单元测试
-cargo test                 # 80 项
+cargo test                 # 85 项
 # 端到端（需 root / iptables / netns）
 tools/test-tproxy.sh       # 9 项：TProxy TCP+UDP、SO_MARK、透明写回
 tools/test-dns.sh          # 12 项：fakeip/hosts/.srs/缓存/DoH 等
 tools/test-sniff.sh        # 10 项：TLS SNI / HTTP Host
 tools/test-mixed.sh        # 17 项：HTTP CONNECT/普通 HTTP、SOCKS5 CONNECT/UDP ASSOCIATE、认证
+tools/test-quic-sniff.sh    # 5 项：QUIC SNI（多包 ClientHello）/陈旧 fake-ip 覆盖/非 QUIC 转发
 SB_BIN=/path/to/sing-box tools/test-hy2.sh   # 8 项：hysteria2 TCP/UDP/分片
 ```
 

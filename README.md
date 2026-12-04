@@ -13,7 +13,7 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 | 入站 | `tproxy`（TCP + UDP，IPv4，原始目的地址 / `SO_MARK` / UDP 透明写回）、`direct`（DNS 劫持口，TCP+UDP）、`mixed`（**HTTP 代理 + SOCKS5**，同一端口按首字节分流；HTTP CONNECT/普通 HTTP 转发、SOCKS5 CONNECT/UDP ASSOCIATE，可选用户名密码认证） |
 | 出站 | `hysteria2`（QUIC + h3 鉴权 + TLS + TCP 流转发 + UDP datagram 含分片/重组已完成；Brutal/salamander 进行中，端口跳跃不做）、`direct`、`block`、`selector` |
 | DNS | UDP/TCP/**DoT/DoH** 上游、`fakeip`（分配/反查/TTL 改写）、`hosts`（path + predefined）、`domain`/`domain_suffix`/`domain_keyword`/`domain_regex`、本地 `.srs` 规则集、`ip_accept_any` 地址限制、缓存（`independent_cache`/TTL）、`reverse_mapping`、IPv4-only 策略 |
-| 路由 | `hijack-dns`、`sniff`（TLS SNI / HTTP Host，嗅探字节回填）、`route`/`reject` 动作、`final`（CN 分流由 iptables ipset 负责，内核不参与） |
+| 路由 | `hijack-dns`、`sniff`（TCP：TLS SNI / HTTP Host；UDP：**QUIC Initial SNI**，含跨包 ClientHello 重组与陈旧 fake-ip 覆盖）、`route`/`reject` 动作、`final`（CN 分流由 iptables ipset 负责，内核不参与） |
 | 平台 | IPv4-only、musl 静态、aarch64（iKuai） |
 
 完整清单与难度评估见 [docs/scope.md](docs/scope.md)。
@@ -35,6 +35,7 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 | M9 | 生产稳定性加固：内核守护（退出码/信号记录 + 自动重启）、崩溃诊断（core/信号/panic 日志/健康日志） | ✅ 完成（0.7.2） |
 | M10 | 版本号策略：去掉 sing-box 兼容版本号，`version` 只报告内核自身版本（配合 ShellCrash-Rs 2.2.0） | ✅ 完成（0.8.0） |
 | M11 | `mixed` 入站补齐 HTTP 代理（CONNECT + 普通 HTTP 转发）与 SOCKS5 UDP ASSOCIATE，认证对两种协议生效 | ✅ 完成（0.9.0） |
+| M12 | QUIC SNI 嗅探：解密 QUIC Initial、跨包重组 ClientHello、陈旧 fake-ip 用 SNI 覆盖成域名 | ✅ 完成（0.10.0） |
 
 M2/M3 已在本地 netns（`tools/test-tproxy.sh` 9 项、`tools/test-dns.sh` 12 项全过）与 iKuai arm64 真机验证：
 
@@ -164,6 +165,10 @@ SB_BIN=/path/to/sing-box tools/test-hy2.sh
 # mixed 入站端到端测试：HTTP CONNECT / 普通 HTTP / SOCKS5 CONNECT /
 # SOCKS5 UDP ASSOCIATE / 用户名密码认证（两种协议）
 tools/test-mixed.sh
+
+# QUIC SNI 嗅探端到端测试（官方 sing-box 真实抓包向量）：
+# 多包 ClientHello 嗅探 / 域名 reject / 陈旧 fake-ip 覆盖 / 非 QUIC 不阻塞
+tools/test-quic-sniff.sh
 ```
 
 端到端测试拓扑：
@@ -211,6 +216,7 @@ src/srs.rs                 sing-box 二进制规则集（.srs）解析，含 suc
 src/ruleset.rs             本地规则集加载与共享
 src/cidr.rs                IP CIDR 匹配
 src/sniff.rs               流量嗅探：TLS ClientHello SNI / HTTP Host
+src/quic_sniff.rs          QUIC Initial 解密与跨包 ClientHello/SNI 嗅探
 src/hysteria2/mod.rs       hysteria2 出站（M5）
 src/hysteria2/client.rs    QUIC 连接复用、h3 鉴权、TCP 流转发
 src/hysteria2/protocol.rs  hysteria2 线协议（varint/TCP 帧/认证头/UDP 帧）
@@ -226,8 +232,12 @@ docs/scope.md              功能清单、难度评估、里程碑
 
 - IPv4-only；IPv6 监听/策略直接报错（管理器侧需同步改 `listen: 0.0.0.0`）。
 - UDP TProxy 暂不处理 IP 分片（IPv4 大包分片）；QUIC/游戏等正常大小的 UDP 包不受影响。
-- sniff 只实现 TCP 的 TLS SNI / HTTP Host；QUIC/UDP 嗅探（以及 SSH/RDP/BitTorrent 等）未实现，
+- sniff 已实现 TCP 的 TLS SNI / HTTP Host 与 UDP 的 QUIC SNI（QUIC v1/v2/draft-29，
+  ClientHello 跨多个 Initial 包也能重组）；SSH/RDP/BitTorrent/STUN 等其它嗅探器未实现，
   这类流量按「嗅探不到域名」继续按后续规则/`final` 处理。
+- QUIC 嗅探到 SNI 后，若原始目标是 fake-ip 段内的地址（例如内核重启后 DNS 映射丢失、
+  客户端仍缓存 28.0.0.x），会把出站目标覆盖为嗅探出的域名，避免把 fake IP 发给代理；
+  非 fake-ip 的真实 IP 目标不会改写。
 - `mixed` 入站 HTTP 代理每条连接只处理一个请求（转发时带 `Connection: close`），不支持
   HTTP keep-alive 多请求复用；CONNECT 隧道不受影响。
 - `mixed` 的 SOCKS5 UDP ASSOCIATE 只接受与 TCP 控制连接同 IP 的客户端，不支持 FRAG 分片。

@@ -432,6 +432,17 @@ impl DnsService {
         None
     }
 
+    /// 地址是否落在 fake-ip 地址段内（即使已经没有域名映射，例如内核重启后的陈旧地址）。
+    pub fn is_fakeip_address(&self, address: IpAddr) -> bool {
+        let IpAddr::V4(address) = address else {
+            return false;
+        };
+        let Ok(stores) = self.fakeips.lock() else {
+            return false;
+        };
+        stores.values().any(|store| store.contains(address))
+    }
+
     /// reverse_mapping 反查（真实 IP → 域名）。
     pub fn reverse_lookup(&self, address: IpAddr) -> Option<String> {
         let mut reverse = self.reverse.lock().ok()?;

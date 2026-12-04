@@ -15,6 +15,8 @@ use crate::log;
 
 pub const PROTOCOL_TLS: &str = "tls";
 pub const PROTOCOL_HTTP: &str = "http";
+/// QUIC（UDP Initial 包里的 TLS ClientHello）。
+pub const PROTOCOL_QUIC: &str = "quic";
 
 /// 单次窥探最多缓存多少字节（防御恶意/超大握手）。
 const MAX_PEEK: usize = 64 * 1024;
@@ -26,6 +28,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_millis(300);
 pub enum Sniffer {
     Tls,
     Http,
+    /// 仅用于 UDP：解析 QUIC Initial 包里的 SNI。
+    Quic,
 }
 
 impl Sniffer {
@@ -33,6 +37,7 @@ impl Sniffer {
         match name {
             PROTOCOL_TLS => Some(Sniffer::Tls),
             PROTOCOL_HTTP => Some(Sniffer::Http),
+            PROTOCOL_QUIC => Some(Sniffer::Quic),
             _ => None,
         }
     }
@@ -41,6 +46,7 @@ impl Sniffer {
         match self {
             Sniffer::Tls => PROTOCOL_TLS,
             Sniffer::Http => PROTOCOL_HTTP,
+            Sniffer::Quic => PROTOCOL_QUIC,
         }
     }
 }
@@ -93,6 +99,8 @@ pub fn detect(buffer: &[u8], sniffers: &[Sniffer]) -> Result<Sniffed, ParseError
                 Err(ParseError::NeedMore) => need_more = true,
                 Err(ParseError::NotMatched) => {}
             },
+            // QUIC 嗅探只适用于 UDP 数据报，TCP 流嗅探时跳过。
+            Sniffer::Quic => {}
         }
     }
     if need_more {
@@ -159,6 +167,25 @@ pub async fn peek(stream: &mut TcpStream, timeout: Duration, sniffers: &[Sniffer
 // ---------------------------------------------------------------------------
 // TLS ClientHello
 // ---------------------------------------------------------------------------
+
+/// 把 QUIC CRYPTO 流里已重组出的 TLS 握手数据当作 TLS record 解析 SNI。
+///
+/// QUIC 的 CRYPTO 数据就是 TLS handshake 字节（没有 record 头），这里补一个
+/// TLS record 头后复用与 TCP 相同的 ClientHello 解析逻辑。
+pub(crate) fn parse_quic_client_hello(handshake: &[u8]) -> Result<Option<String>, ParseError> {
+    if handshake.is_empty() {
+        return Err(ParseError::NeedMore);
+    }
+    if handshake.len() > 18432 {
+        return Err(ParseError::NotMatched);
+    }
+    let mut record = Vec::with_capacity(5 + handshake.len());
+    record.push(0x16);
+    record.extend_from_slice(&[0x03, 0x03]);
+    record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+    record.extend_from_slice(handshake);
+    parse_tls_client_hello(&record)
+}
 
 /// 解析 TLS ClientHello 里的 SNI。
 ///

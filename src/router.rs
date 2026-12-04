@@ -138,8 +138,10 @@ impl CompiledRule {
                 let timeout = rule.timeout.or(sniff::DEFAULT_TIMEOUT);
                 let mut sniffers = Vec::new();
                 if rule.sniffer.is_empty() {
+                    // 默认同时启用 TCP 的 TLS/HTTP 与 UDP 的 QUIC 嗅探（对齐 sing-box）。
                     sniffers.push(Sniffer::Tls);
                     sniffers.push(Sniffer::Http);
+                    sniffers.push(Sniffer::Quic);
                 } else {
                     for name in &rule.sniffer.0 {
                         match Sniffer::parse(name) {
@@ -532,6 +534,41 @@ impl Router {
         RouteDecision::Route(self.default_outbound.clone())
     }
 
+    /// UDP 数据报的嗅探计划：按规则顺序找到第一个 `sniff` 动作，返回超时与
+    /// 需要执行的嗅探器（当前仅支持 QUIC）。命中 route/reject/hijack-dns 时返回 None。
+    pub fn packet_sniff_plan(&self, meta: &ConnMeta) -> Option<(Duration, Vec<Sniffer>)> {
+        if meta.sniffed_protocol.is_some() {
+            return None;
+        }
+        for rule in &self.rules {
+            if !rule.matches(meta, &self.rule_sets) {
+                continue;
+            }
+            match &rule.action {
+                CompiledAction::Route(_) | CompiledAction::HijackDns | CompiledAction::Reject => {
+                    return None;
+                }
+                CompiledAction::Sniff { timeout, sniffers } => {
+                    let packet_sniffers: Vec<Sniffer> = sniffers
+                        .iter()
+                        .copied()
+                        .filter(|sniffer| *sniffer == Sniffer::Quic)
+                        .collect();
+                    if packet_sniffers.is_empty() {
+                        continue;
+                    }
+                    return Some((*timeout, packet_sniffers));
+                }
+            }
+        }
+        None
+    }
+
+    /// 地址是否属于 fake-ip 段（用于陈旧 fake-ip 的兜底覆盖判断）。
+    pub fn is_fakeip_address(&self, address: std::net::IpAddr) -> bool {
+        self.dns.is_fakeip_address(address)
+    }
+
     /// TCP 连接的路由：在匹配过程中执行 `sniff` 动作。
     ///
     /// 返回路由决策 + 嗅探时读出的字节（调用方必须先消费它）。
@@ -585,7 +622,15 @@ impl Router {
                         ));
                         continue;
                     }
-                    let result = sniff::peek(stream, *timeout, sniffers).await;
+                    let stream_sniffers: Vec<Sniffer> = sniffers
+                        .iter()
+                        .copied()
+                        .filter(|sniffer| *sniffer != Sniffer::Quic)
+                        .collect();
+                    if stream_sniffers.is_empty() {
+                        continue;
+                    }
+                    let result = sniff::peek(stream, *timeout, &stream_sniffers).await;
                     if !prefetched.is_empty() {
                         // 理论上前面的 sniff 已经处理过；保守合并。
                         let mut merged = prefetched;

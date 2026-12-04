@@ -1,6 +1,6 @@
 [package]
 name = "crashcore-rs"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 rust-version = "1.85"
 description = "CrashCore-Rs：sing-box 兼容内核的 Rust 重写（TProxy + hysteria2，iKuai arm64 / musl），供 ShellCrash-Rs 使用"
@@ -24,6 +24,7 @@ webpki-root-certs = "1"
 h3-quinn = "0.0.10"
 http = "1"
 libc = "0.2"
+ring = "0.17"
 quinn = { version = "0.11.12", default-features = false, features = ["log", "runtime-tokio", "rustls-ring"] }
 regex = "1"
 serde = { version = "1", features = ["derive"] }
