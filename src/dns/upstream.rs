@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use anyhow::{bail, Context, Result};
 use quinn::rustls;
@@ -46,7 +46,7 @@ async fn read_tcp_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>>
     Ok(response)
 }
 
-async fn duplex_tcp_exchange<S>(mut stream: S, query: &[u8]) -> Result<Vec<u8>>
+async fn duplex_tcp_exchange<S>(stream: &mut S, query: &[u8]) -> Result<Vec<u8>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -55,15 +55,59 @@ where
         .await
         .context("write dns tcp query")?;
     stream.flush().await.ok();
-    read_tcp_frame(&mut stream).await
+    read_tcp_frame(stream).await
 }
 
-/// 普通 TCP DNS 查询。
+/// 复用的 DNS TCP 连接（按上游地址 + mark）。
+type TcpDnsHandle = Arc<tokio::sync::Mutex<tokio::net::TcpStream>>;
+static TCP_DNS_POOL: OnceLock<tokio::sync::Mutex<HashMap<(SocketAddr, u32), TcpDnsHandle>>> =
+    OnceLock::new();
+
+async fn tcp_dns_stream(address: SocketAddr, mark: u32) -> Result<TcpDnsHandle> {
+    let pool = TCP_DNS_POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+    if let Some(stream) = pool.lock().await.get(&(address, mark)).cloned() {
+        return Ok(stream);
+    }
+    let stream = Arc::new(tokio::sync::Mutex::new(
+        net::dial_tcp(address, mark)
+            .await
+            .with_context(|| format!("connect dns tcp {address}"))?,
+    ));
+    pool.lock().await.insert((address, mark), stream.clone());
+    Ok(stream)
+}
+
+/// 复用的 DNS TLS 连接（按上游地址 + SNI + insecure + mark）。
+type TlsDnsHandle = Arc<tokio::sync::Mutex<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>>;
+type TlsPoolKey = (SocketAddr, String, bool, u32);
+type TlsPool = tokio::sync::Mutex<HashMap<TlsPoolKey, TlsDnsHandle>>;
+static TLS_DNS_POOL: OnceLock<TlsPool> = OnceLock::new();
+
+/// 普通 TCP DNS 查询（连接复用，失败重连一次）。
 pub async fn exchange_tcp(address: SocketAddr, query: &[u8], mark: u32) -> Result<Vec<u8>> {
-    let stream = net::dial_tcp(address, mark)
-        .await
-        .with_context(|| format!("connect dns tcp {address}"))?;
-    duplex_tcp_exchange(stream, query).await
+    let pool = TCP_DNS_POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+    let mut last_error = None;
+    for attempt in 0..2 {
+        let stream = match tcp_dns_stream(address, mark).await {
+            Ok(stream) => stream,
+            Err(err) => return Err(err),
+        };
+        let result = {
+            let mut stream = stream.lock().await;
+            duplex_tcp_exchange(&mut *stream, query).await
+        };
+        match result {
+            Ok(response) => return Ok(response),
+            Err(err) => {
+                pool.lock().await.remove(&(address, mark));
+                if attempt == 1 {
+                    return Err(err);
+                }
+                last_error = Some(err);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("dns tcp exchange failed")))
 }
 
 async fn tls_connect(
@@ -86,7 +130,7 @@ async fn tls_connect(
         .context("dns tls handshake")
 }
 
-/// DNS over TLS 查询。
+/// DNS over TLS 查询（连接复用，失败重连一次）。
 pub async fn exchange_tls(
     address: SocketAddr,
     server_name: &str,
@@ -94,8 +138,39 @@ pub async fn exchange_tls(
     query: &[u8],
     mark: u32,
 ) -> Result<Vec<u8>> {
-    let stream = tls_connect(address, server_name, insecure, &[], mark).await?;
-    duplex_tcp_exchange(stream, query).await
+    let pool = TLS_DNS_POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+    let key = (address, server_name.to_string(), insecure, mark);
+    let mut last_error = None;
+    for attempt in 0..2 {
+        let stream = {
+            let existing = pool.lock().await.get(&key).cloned();
+            match existing {
+                Some(stream) => stream,
+                None => {
+                    let stream = Arc::new(tokio::sync::Mutex::new(
+                        tls_connect(address, server_name, insecure, &[], mark).await?,
+                    ));
+                    pool.lock().await.insert(key.clone(), stream.clone());
+                    stream
+                }
+            }
+        };
+        let result = {
+            let mut stream = stream.lock().await;
+            duplex_tcp_exchange(&mut *stream, query).await
+        };
+        match result {
+            Ok(response) => return Ok(response),
+            Err(err) => {
+                pool.lock().await.remove(&key);
+                if attempt == 1 {
+                    return Err(err);
+                }
+                last_error = Some(err);
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("dns tls exchange failed")))
 }
 
 /// DoH 的 HTTP/2 连接池：按 (address, server_name, insecure, path, mark) 复用连接。

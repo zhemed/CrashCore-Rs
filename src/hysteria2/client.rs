@@ -76,7 +76,11 @@ impl Hysteria2Options {
         if !outbound.tls.enabled {
             bail!("hysteria2 outbound requires tls.enabled");
         }
-        let alpn = outbound.tls.alpn.0.clone();
+        let alpn = if outbound.tls.alpn.0.is_empty() {
+            vec!["h3".to_string()]
+        } else {
+            outbound.tls.alpn.0.clone()
+        };
         let udp_disabled = !outbound.network.is_empty() && !outbound.network.contains("udp");
         let obfs = if outbound.obfs.kind.is_empty() {
             None

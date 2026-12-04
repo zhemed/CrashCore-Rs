@@ -108,11 +108,8 @@ pub fn build_client_config(
         }
         builder.with_root_certificates(roots).with_no_client_auth()
     };
-    let protocols: Vec<Vec<u8>> = if alpn.is_empty() {
-        vec![b"h3".to_vec()]
-    } else {
-        alpn.iter().map(|item| item.as_bytes().to_vec()).collect()
-    };
+    // 空列表表示不设置 ALPN（DoT 不需要）；hysteria2 解析配置时会显式补默认 h3。
+    let protocols: Vec<Vec<u8>> = alpn.iter().map(|item| item.as_bytes().to_vec()).collect();
     config.alpn_protocols = protocols;
     // 避免未使用的参数告警：SNI 由 quinn 的 connect(server_name) 提供。
     let _ = server_name;
@@ -143,8 +140,14 @@ mod tests {
 
     #[test]
     fn insecure_config_has_h3_alpn() {
-        let config = build_client_config("example.com", true, &[]).unwrap();
+        let config = build_client_config("example.com", true, &["h3".to_string()]).unwrap();
         assert_eq!(config.alpn_protocols, vec![b"h3".to_vec()]);
+    }
+
+    #[test]
+    fn empty_alpn_means_no_alpn() {
+        let config = build_client_config("example.com", true, &[]).unwrap();
+        assert!(config.alpn_protocols.is_empty());
     }
 
     #[test]
@@ -162,7 +165,8 @@ mod tests {
 
     #[test]
     fn secure_config_loads_roots() {
-        let config = build_client_config("example.com", false, &[]).unwrap();
-        assert!(!config.alpn_protocols.is_empty());
+        // secure 配置会加载 webpki 根证书；ALPN 由调用方显式指定。
+        let config = build_client_config("example.com", false, &["h3".to_string()]).unwrap();
+        assert_eq!(config.alpn_protocols, vec![b"h3".to_vec()]);
     }
 }

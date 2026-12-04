@@ -3,16 +3,23 @@
 //! 与 sing-box 对齐：从 `inet4_range` 的 `network+2` 开始顺序分配（跳过网络地址与广播地址），
 //! 域名与地址双向映射，同一域名复用同一地址。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 
 use anyhow::{bail, Context, Result};
+
+/// fake-ip 映射的默认容量上限。映射只增不减会让 RSS 随"历史访问过的唯一域名数"长期上涨；
+/// 超过容量后按分配顺序淘汰最旧映射（FIFO），保证长跑内存有界。
+const DEFAULT_FAKEIP_CAPACITY: usize = 16_384;
 
 pub struct FakeIpStore {
     network: u32,
     broadcast: u32,
     /// 当前已分配地址（sing-box 语义：初始为 network+1，创建时先 Next）。
     current: u32,
+    capacity: usize,
+    /// 分配顺序（FIFO 淘汰用）。
+    order: VecDeque<String>,
     domain_to_address: HashMap<String, Ipv4Addr>,
     address_to_domain: HashMap<Ipv4Addr, String>,
 }
@@ -46,6 +53,8 @@ impl FakeIpStore {
             network,
             broadcast,
             current: network.wrapping_add(1),
+            capacity: DEFAULT_FAKEIP_CAPACITY,
+            order: VecDeque::new(),
             domain_to_address: HashMap::new(),
             address_to_domain: HashMap::new(),
         })
@@ -65,14 +74,30 @@ impl FakeIpStore {
         if let Some(address) = self.domain_to_address.get(domain) {
             return *address;
         }
+        // 容量到达上限：淘汰最旧的映射（FIFO），避免长期运行内存单调增长。
+        while self.domain_to_address.len() >= self.capacity {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(address) = self.domain_to_address.remove(&oldest) {
+                self.address_to_domain.remove(&address);
+            }
+        }
         let mut next = self.current.wrapping_add(1);
         if next >= self.broadcast || !self.contains(u32_to_ip(next)) {
             next = self.network.wrapping_add(2);
         }
         self.current = next;
         let address = u32_to_ip(next);
-        self.domain_to_address.insert(domain.to_string(), address);
-        self.address_to_domain.insert(address, domain.to_string());
+        // 地址池绕回复用：清掉该地址上的旧域名映射，避免反查指向错误域名。
+        if let Some(old_domain) = self.address_to_domain.remove(&address) {
+            self.domain_to_address.remove(&old_domain);
+            self.order.retain(|item| item != &old_domain);
+        }
+        let domain = domain.to_string();
+        self.domain_to_address.insert(domain.clone(), address);
+        self.address_to_domain.insert(address, domain.clone());
+        self.order.push_back(domain);
         address
     }
 
@@ -121,6 +146,36 @@ mod tests {
         assert_eq!(address, Ipv4Addr::new(10, 255, 255, 254));
         let wrapped = store.create("y.com");
         assert_eq!(wrapped, Ipv4Addr::new(10, 255, 0, 2));
+    }
+
+    #[test]
+    fn capacity_bounds_memory() {
+        let mut store = FakeIpStore::from_cidr("28.0.0.0/8").unwrap();
+        store.capacity = 4;
+        for index in 0..10 {
+            store.create(&format!("d{index}.example.com"));
+        }
+        assert_eq!(store.len(), 4);
+        assert!(store.lookup(Ipv4Addr::new(28, 0, 0, 2)).is_none());
+        assert!(store.lookup(Ipv4Addr::new(28, 0, 0, 3)).is_none());
+        assert!(store.lookup(Ipv4Addr::new(28, 0, 0, 11)).as_deref() == Some("d9.example.com"));
+    }
+
+    #[test]
+    fn wraparound_clears_old_mapping() {
+        let mut store = FakeIpStore::from_cidr("10.255.0.0/16").unwrap();
+        let first = store.create("old.example.com");
+        assert_eq!(first, Ipv4Addr::new(10, 255, 0, 2));
+        // 把分配指针推到广播地址前，下一次分配会绕回 network+2（与 first 冲突）。
+        store.current = 0x0AFF_FFFE;
+        let reused = store.create("new.example.com");
+        assert_eq!(reused, first);
+        assert_eq!(
+            store.lookup(reused).as_deref(),
+            Some("new.example.com"),
+            "绕回复用时反查必须指向新域名"
+        );
+        assert_eq!(store.lookup(first), Some("new.example.com".to_string()));
     }
 
     #[test]
