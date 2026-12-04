@@ -85,6 +85,11 @@ arm64 静态产物 3.2 MB（Go 版 61.6 MB）。
 `/usr/share/ShellCrash/CrashCore.tar.gz`，删除 `/tmp/ShellCrash/CrashCore`，执行
 `/usr/share/ShellCrash/crash -s restart` 即可（管理器会自动切回官方内核配置分支）。
 
+## 给管理器/SC 的接口契约
+
+内核 CLI、配置子集、版本号语义与"去掉 sing-box 兼容版本号"的迁移方案，见
+[docs/kernel-interface.md](docs/kernel-interface.md)。SC 侧适配 0.7.x 内核请先读这份文档。
+
 ## 崩溃诊断与内核守护（0.7.2）
 
 2026-12-04 生产环境出现过一次内核**静默退出**：`CrashCore.log` 停在一条普通 INFO 行，
