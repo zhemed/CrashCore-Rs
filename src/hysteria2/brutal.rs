@@ -163,7 +163,9 @@ impl BrutalController {
             return;
         }
         let ack_rate = self.ack_rate();
-        let window = (rate as f64) * self.srtt.as_secs_f64() / ack_rate;
+        // 对齐 sing-quic：cwnd = 2 × rate × srtt / ackRate（quinn 的 pacing 由窗口推导，
+        // 实测 1× 窗口只能达到目标速率的约一半，2× 与 Go 版 Brutal 的 cwnd 公式一致）。
+        let window = 2.0 * (rate as f64) * self.srtt.as_secs_f64() / ack_rate;
         self.window = (window as u64).clamp(self.min_window(), MAX_WINDOW);
     }
 
@@ -250,7 +252,7 @@ impl Controller for BrutalController {
         if rate == 0 {
             return self.min_window();
         }
-        let window = (rate as f64) * INITIAL_RTT.as_secs_f64();
+        let window = 2.0 * (rate as f64) * INITIAL_RTT.as_secs_f64();
         (window as u64).clamp(self.min_window(), MAX_WINDOW)
     }
 
@@ -295,7 +297,7 @@ mod tests {
                                                           // 未测量 RTT 前用 100ms：窗口 = 10Mbps × 0.1s ≈ 125000 字节。
         let initial = controller.initial_window();
         assert!(
-            (100_000..=200_000).contains(&initial),
+            (200_000..=300_000).contains(&initial),
             "initial window = {initial}"
         );
         // 有 ACK 后窗口按 srtt 重算，保持同一数量级。
@@ -351,7 +353,7 @@ mod tests {
         assert!((ack_rate - MIN_ACK_RATE).abs() < f64::EPSILON);
         controller.recompute_window();
         let window = controller.window();
-        let base = (1_000_000_f64 * controller.srtt.as_secs_f64() / 1.0) as u64;
-        assert!(window > base, "丢包后窗口应按 ackRate 放大");
+        let base = 2.0 * 1_000_000_f64 * controller.srtt.as_secs_f64();
+        assert!((window as f64) > base, "丢包后窗口应按 ackRate 放大");
     }
 }
