@@ -353,9 +353,15 @@ impl DnsService {
                     } else {
                         server.inet4_range.as_str()
                     };
-                    let store = FakeIpStore::from_cidr(range).with_context(|| {
-                        format!("dns server \"{}\" invalid inet4_range", server.tag)
-                    })?;
+                    let capacity = if server.cache_capacity > 0 {
+                        server.cache_capacity as usize
+                    } else {
+                        fakeip::DEFAULT_FAKEIP_CAPACITY
+                    };
+                    let store = FakeIpStore::from_cidr_with_capacity(range, capacity)
+                        .with_context(|| {
+                            format!("dns server \"{}\" invalid inet4_range", server.tag)
+                        })?;
                     fakeips.insert(server.tag.clone(), store);
                     Transport::FakeIp {
                         tag: server.tag.clone(),

@@ -12,7 +12,7 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 |---|---|
 | 入站 | `tproxy`（TCP + UDP，IPv4，原始目的地址 / `SO_MARK` / UDP 透明写回）、`direct`（DNS 劫持口，TCP+UDP）、`mixed`（**HTTP 代理 + SOCKS5**，同一端口按首字节分流；HTTP CONNECT/普通 HTTP 转发、SOCKS5 CONNECT/UDP ASSOCIATE，可选用户名密码认证） |
 | 出站 | `hysteria2`（QUIC + h3 鉴权 + TLS + TCP/UDP + **Brutal 拥塞控制** + TLS 会话恢复/0-RTT + 自动重连；salamander 混淆与端口跳跃不做）、`direct`、`block`、`selector` |
-| DNS | UDP/TCP/**DoT/DoH** 上游、`fakeip`（分配/反查/TTL 改写）、`hosts`（path + predefined）、`domain`/`domain_suffix`/`domain_keyword`/`domain_regex`、本地 `.srs` 规则集、`ip_accept_any` 地址限制、缓存（`independent_cache`/TTL）、`reverse_mapping`、IPv4-only 策略 |
+| DNS | UDP/TCP/**DoT/DoH** 上游、`fakeip`（分配/反查/TTL 改写，映射容量可配）、`hosts`（path + predefined）、`domain`/`domain_suffix`/`domain_keyword`/`domain_regex`、本地 `.srs` 规则集、`ip_accept_any` 地址限制、缓存（`independent_cache`/TTL）、`reverse_mapping`、IPv4-only 策略 |
 | 路由 | `hijack-dns`、`sniff`（TCP：TLS SNI / HTTP Host；UDP：**QUIC Initial SNI**，含跨包 ClientHello 重组与陈旧 fake-ip 覆盖）、`route`/`reject` 动作、`final`（CN 分流由 iptables ipset 负责，内核不参与） |
 | 平台 | IPv4-only、musl 静态、aarch64（iKuai） |
 

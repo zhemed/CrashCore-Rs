@@ -432,6 +432,8 @@ pub struct DnsServer {
     pub predefined: HashMap<String, ListOrString>,
     pub inet4_range: String,
     pub inet6_range: String,
+    /// fakeip 映射容量上限（0 = 默认 16384）；只对 `type: fakeip` 的 DNS server 生效。
+    pub cache_capacity: u32,
     pub routing_mark: u32,
     pub detour: String,
     pub domain_resolver: String,

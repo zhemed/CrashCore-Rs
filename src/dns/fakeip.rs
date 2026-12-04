@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 
 /// fake-ip 映射的默认容量上限。映射只增不减会让 RSS 随"历史访问过的唯一域名数"长期上涨；
 /// 超过容量后按分配顺序淘汰最旧映射（FIFO），保证长跑内存有界。
-const DEFAULT_FAKEIP_CAPACITY: usize = 16_384;
+pub const DEFAULT_FAKEIP_CAPACITY: usize = 16_384;
 
 pub struct FakeIpStore {
     network: u32,
@@ -25,8 +25,13 @@ pub struct FakeIpStore {
 }
 
 impl FakeIpStore {
-    /// 从 CIDR 字符串创建（只支持 IPv4）。
+    /// 从 CIDR 字符串创建（只支持 IPv4），使用默认容量。
     pub fn from_cidr(cidr: &str) -> Result<Self> {
+        Self::from_cidr_with_capacity(cidr, DEFAULT_FAKEIP_CAPACITY)
+    }
+
+    /// 从 CIDR 字符串创建，并指定映射容量上限（至少 16）。
+    pub fn from_cidr_with_capacity(cidr: &str, capacity: usize) -> Result<Self> {
         let (address, prefix) = cidr
             .split_once('/')
             .with_context(|| format!("invalid fakeip range \"{cidr}\""))?;
@@ -53,7 +58,7 @@ impl FakeIpStore {
             network,
             broadcast,
             current: network.wrapping_add(1),
-            capacity: DEFAULT_FAKEIP_CAPACITY,
+            capacity: capacity.max(16),
             order: VecDeque::new(),
             domain_to_address: HashMap::new(),
             address_to_domain: HashMap::new(),
@@ -146,6 +151,14 @@ mod tests {
         assert_eq!(address, Ipv4Addr::new(10, 255, 255, 254));
         let wrapped = store.create("y.com");
         assert_eq!(wrapped, Ipv4Addr::new(10, 255, 0, 2));
+    }
+
+    #[test]
+    fn explicit_capacity_is_honored() {
+        let store = FakeIpStore::from_cidr_with_capacity("28.0.0.0/8", 32).unwrap();
+        assert_eq!(store.capacity, 32);
+        let store = FakeIpStore::from_cidr_with_capacity("28.0.0.0/8", 1).unwrap();
+        assert_eq!(store.capacity, 16, "容量下限保护");
     }
 
     #[test]
