@@ -11,7 +11,7 @@ use crate::log;
 use crate::router::Router;
 use crate::ruleset::RuleSetStore;
 use crate::validate;
-use crate::{KERNEL_VERSION, VERSION};
+use crate::KERNEL_VERSION;
 
 pub struct App {
     router: Arc<Router>,
@@ -54,7 +54,7 @@ impl App {
         for task in &self.tasks {
             task.abort();
         }
-        log::info("sing-box stopped");
+        log::info("CrashCore-Rs stopped");
     }
 }
 
@@ -93,12 +93,12 @@ pub async fn run(config: config::Config) -> Result<()> {
     spawn_health_logger();
     let mut app = App::build(config)?;
     log::info(&format!(
-        "sing-box {VERSION} (rust kernel {KERNEL_VERSION}) starting, {} inbound(s), {} outbound(s)",
+        "CrashCore-Rs {KERNEL_VERSION} starting, {} inbound(s), {} outbound(s)",
         app.config.inbounds.len(),
         app.config.outbounds.len()
     ));
     app.start()?;
-    log::info("sing-box started");
+    log::info("CrashCore-Rs started");
     app.wait().await;
     Ok(())
 }

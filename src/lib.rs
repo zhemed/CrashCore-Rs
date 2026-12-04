@@ -24,9 +24,5 @@ pub mod srs;
 pub mod tls_client;
 pub mod validate;
 
-/// 兼容的 sing-box 版本（管理器 probe_version 读取这个值，必须与上游发行版一致，
-/// 否则管理器更新检查会认为内核过期并重新下载官方 Go 版）。
-pub const VERSION: &str = "1.13.18";
-
-/// Rust 内核自身版本。
-pub const KERNEL_VERSION: &str = "0.7.2";
+/// 内核自身版本（唯一对外版本号；管理器 probe_version 读取 `rust kernel <ver>` 行）。
+pub const KERNEL_VERSION: &str = "0.8.0";

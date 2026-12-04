@@ -1,25 +1,23 @@
 # 内核接口契约（供 SC / 管理器适配）
 
 本文档面向负责 ShellCrash-Rs（下文简称 SC）等管理器的同学，说明 CrashCore-Rs（Rust 内核，
-下文简称内核）对外暴露的接口、当前 SC 2.1.2 对内核的依赖点，以及"把 sing-box 兼容版本号
-从 SC 里去掉"时需要一并改掉的地方。
+下文简称内核）对外暴露的接口与版本约定。
 
-- 内核仓库：<https://github.com/zhemed/CrashCore-Rs>（当前 tag `v0.7.2`）
-- 管理器参考实现：<https://github.com/zhemed/ShellCrash-Rs>（当前 2.1.2，已完整适配本内核，
-  可直接当参考代码）
-- 内核版本：`0.7.2`；兼容的 sing-box 配置格式版本：`1.13.18`
+> **2026-12-04 已按"方案 2"切换**（见第 5 节）：内核 0.8.0 不再输出 sing-box 兼容版本号，
+> 只报告自身版本；管理器需 ShellCrash-Rs 2.2.0+。`1.13.18` 仅作为**配置格式参考版本**保留在
+> 文档/测试里，不再出现在任何版本输出中。
 
-## 1. 三个版本号的区别
+- 内核仓库：<https://github.com/zhemed/CrashCore-Rs>（当前 tag `v0.8.0`）
+- 管理器参考实现：<https://github.com/zhemed/ShellCrash-Rs>（当前 2.2.0，已完整适配本内核）
+- 内核版本：`0.8.0`；配置格式参考：sing-box `1.13.18` 子集（仅文档语义，不对外输出）
+
+## 1. 版本号说明
 
 | 版本号 | 含义 | 出现位置 |
 |---|---|---|
-| `1.13.18` | **兼容的 sing-box 版本号**。内核的 CLI、配置字段、`version` 输出第一行故意保持 sing-box 语义，方便现有管理器/工具链复用 | `CrashCore version` 第一行 `sing-box version 1.13.18`；SC 配置里的 `core_v`/`singbox_v` |
-| `0.7.2` | **内核自身版本**（CrashCore-Rs） | `CrashCore version` 第二行 `Environment: rust kernel 0.7.2 …`；`-h` 首行含 `Rust kernel` |
-| `2.1.2` | **SC 管理器版本**，与内核版本无关 | SC 二进制 `crash -v`、`$CRASHDIR/version` |
-
-> SC 想要"踢掉 sing-box 兼容版本号"时，只需要让 SC 不再把 `1.13.18` 当作 sing-box 版本去
-> 展示/比较；内核的版本信息以第二行 `rust kernel <ver>` 为准。内核侧是否去掉第一行的
-> `sing-box version …` 需要协调（见第 5 节）。
+| `0.8.0` | **内核自身版本**（CrashCore-Rs），唯一对外版本号 | `CrashCore version` 首行 `CrashCore-Rs version 0.8.0`、第二行 `Environment: rust kernel 0.8.0 …`；`-h` 首行含 `Rust kernel`；SC 配置里的 `core_v` |
+| `2.2.0` | **SC 管理器版本**，与内核版本无关 | SC 二进制 `crash -v`、`$CRASHDIR/version` |
+| `1.13.18` | 仅作为**配置格式参考**（字段/语义对齐的上游版本），**不输出、不比较** | 文档、测试样本、代码注释 |
 
 ## 2. CLI 契约（必须保持稳定）
 
@@ -41,15 +39,14 @@ CrashCore -h / --help
   `received SIGTERM, shutting down` 后正常退出（退出码 0）。
 - 退出码：0 正常；1 参数/配置/校验错误；内核崩溃时由信号决定（如 139=SIGSEGV）。
 
-### 2.1 当前 SC 2.1.2 依赖的输出格式
+### 2.1 SC 2.2.0 依赖的输出格式
 
-- `version` 第一行必须是 `sing-box version <ver>`，SC 取**第三个字段**填 `core_v`、做更新比较、
-  生成 `sing-box/singbox/<ver>` User-Agent；
-- `-h` 输出里必须含 `Rust kernel` 字样，SC 用它区分"Rust 内核 vs 官方 Go 内核"
-  （不同内核生成的配置不同，见第 3 节）。
-
-如果 SC 新版不再需要这些，可以去掉第一行 `sing-box version`（内核改动很小，见第 5 节），
-或 SC 直接读第二行 `rust kernel <ver>`。
+- `version` 首行 `CrashCore-Rs version <ver>`，第二行 `Environment: rust kernel <ver> <target>`；
+  SC 从 `rust kernel` 行取版本填 `core_v`、做更新比较、生成 `CrashCore-Rs/<ver>` User-Agent；
+- `-h` 输出里含 `Rust kernel` 字样，SC 用它区分"Rust 内核 vs 官方 Go 内核"
+  （不同内核生成的配置不同，见第 3 节）；
+- 兼容：SC 2.2.0 遇到旧版内核（0.7.x，首行 `sing-box version <ver>`）或官方 sing-box 时，
+  仍可回退取第三字段，便于回滚/过渡。
 
 ## 3. 配置子集与"必须由 SC 保证的写法"
 
@@ -88,27 +85,32 @@ CrashCore -h / --help
   - 每 10 分钟输出 `health: rss=… threads=… fds=…` 健康日志。
   - 建议 SC 启动内核时设置 `ulimit -c unlimited` 并传 `CRASHCORE_CRASH_LOG`，
     这样出问题能拿到 `/tmp/coredump/CrashCore` + 崩溃日志（core 需与内核版本匹配，
-    仓库 tag `v0.7.2` 提供对应二进制）。
+    仓库 tag `v0.8.0` 提供对应二进制）。
 
-## 5. 去掉 sing-box 兼容版本号的两种做法
+## 5. 版本号方案（已选方案 2 并实施）
 
-**方案 1：内核保持不变，SC 侧停止依赖（推荐，零风险）**
+| 方案 | 做法 | 结论 |
+|---|---|---|
+| 方案 1 | 内核保持 `sing-box version 1.13.18` 第一行，SC 侧改为读第二行停止依赖 | 未采用 |
+| **方案 2** | **内核改为报告自身版本，SC 同步切换** | **已采用（内核 0.8.0 / SC 2.2.0）** |
 
-- 内核继续保持 `sing-box version 1.13.18` 第一行与 `-h` 中的 `sing-box` 字样；
-- SC 展示/更新逻辑改为读第二行 `rust kernel 0.7.2`，`core_v` 不再用于和远端
-  `singbox_v` 比较（或干脆由 SC 自己维护内核版本清单）；
-- 优点：现网 SC 2.1.2、官方 sing-box 工具链都不会被影响；改动只在 SC。
+方案 2 的最终形态：
 
-**方案 2：内核改为报告自身版本（需要和 SC 同步切换）**
+```
+$ CrashCore version
+CrashCore-Rs version 0.8.0
 
-- 内核 `version` 第一行改为 `CrashCore-Rs version 0.7.2`，另加一行
-  `sing-box-compat: 1.13.18`；`-h` 保留 `Rust kernel` 标识；
-- 影响：旧 SC（2.1.2 及以前）的 `probe_version` 取不到第三个字段 → `core_v` 为空、
-  更新菜单显示"未知"（服务启停不受影响）；官方 sing-box 工具链也不再识别；
-- 建议：等新版 SC 就绪后一起切换，内核侧改动很小（`src/cli.rs::print_version` 一处）。
+Environment: rust kernel 0.8.0 aarch64-linux
+Tags: with_hysteria2,with_tproxy,with_fakeip,with_srs,with_sniff
+CGO: disabled
+```
 
-请 SC 负责人明确选哪种；若选方案 2，我可以出一个内核分支（`version` 输出可切换，
-用 feature/环境变量兼容两种格式），切换窗口由 SC 侧决定。
+- `-h` 首行：`CrashCore-Rs (Rust kernel) — 兼容 sing-box 配置子集的内核`（保留 `Rust kernel` 标识）；
+- 启动日志：`CrashCore-Rs 0.8.0 starting, N inbound(s), M outbound(s)`；
+- 旧 SC（≤2.1.2）读不到第三个字段 → `core_v` 为空、更新菜单显示"未知"，服务启停不受影响；
+  且旧 SC 的 `-h` 校验要求 `sing-box` 字样，新内核下会拒装——因此**必须 SC 先升级到 2.2.0，
+  再更新内核**（SC 2.2.0 同时兼容新旧内核）；
+- 官方 sing-box 工具链不再识别该内核，回滚到官方内核时走 SC 2.2.0 的 `singbox` 兼容分支。
 
 ## 6. 自测与验收
 

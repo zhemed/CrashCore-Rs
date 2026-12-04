@@ -33,6 +33,7 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 | M6b | 整机替换 Go 内核：管理器配置改动、真机切换、性能与内存对比 | ✅ 完成 |
 | M8 | 管理器发行资产切换为 CrashCore-Rs（ShellCrash-Rs 2.1.1） | ✅ 完成 |
 | M9 | 生产稳定性加固：内核守护（退出码/信号记录 + 自动重启）、崩溃诊断（core/信号/panic 日志/健康日志） | ✅ 完成（0.7.2） |
+| M10 | 版本号策略：去掉 sing-box 兼容版本号，`version` 只报告内核自身版本（配合 ShellCrash-Rs 2.2.0） | ✅ 完成（0.8.0） |
 
 M2/M3 已在本地 netns（`tools/test-tproxy.sh` 9 项、`tools/test-dns.sh` 12 项全过）与 iKuai arm64 真机验证：
 
@@ -87,8 +88,9 @@ arm64 静态产物 3.2 MB（Go 版 61.6 MB）。
 
 ## 给管理器/SC 的接口契约
 
-内核 CLI、配置子集、版本号语义与"去掉 sing-box 兼容版本号"的迁移方案，见
-[docs/kernel-interface.md](docs/kernel-interface.md)。SC 侧适配 0.7.x 内核请先读这份文档。
+内核 CLI、配置子集、版本号语义见 [docs/kernel-interface.md](docs/kernel-interface.md)。
+0.8.0 起内核版本号只报告自身版本（`CrashCore-Rs version 0.8.0`），不再输出 sing-box
+兼容版本号；管理器需为 ShellCrash-Rs 2.2.0+。SC 侧适配请先读这份文档。
 
 ## 崩溃诊断与内核守护（0.7.2）
 
@@ -173,8 +175,8 @@ ShellCrash-Rs（`src/core.rs`）对内核的调用：
 
 | 调用 | 要求 |
 |---|---|
-| `CrashCore -h` | 输出必须包含 `sing-box` 字样 |
-| `CrashCore version` | 首行第 3 个字段为版本号，这里固定输出 `1.13.18`（与上游发行版一致，避免管理器误判需要更新） |
+| `CrashCore -h` | 输出必须包含 `Rust kernel` 字样（管理器据此识别 Rust 内核；官方 Go 内核没有该字样） |
+| `CrashCore version` | 首行 `CrashCore-Rs version 0.8.0`；第二行 `Environment: rust kernel 0.8.0 <target>`（管理器从该行取版本） |
 | `CrashCore format -c <文件>` | 解析用户配置并输出格式化 JSON |
 | `CrashCore check -D <BINDIR> -C <jsons目录>` | 校验合并后的配置目录，失败时 stderr 带出错文件名（`cust_*.json`） |
 | `CrashCore run -D <BINDIR> -C <jsons目录>` | 前台运行，日志含 `error`/`fatal`，响应 SIGTERM 优雅退出 |

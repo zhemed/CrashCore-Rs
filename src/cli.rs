@@ -3,13 +3,13 @@
 use std::path::PathBuf;
 
 use crate::config;
-use crate::{log, runtime, validate, KERNEL_VERSION, VERSION};
+use crate::{log, runtime, validate, KERNEL_VERSION};
 
 const HELP_TEXT: &str = "\
-sing-box (Rust kernel) — 兼容 sing-box 1.13.18 配置子集的内核
+CrashCore-Rs (Rust kernel) — 兼容 sing-box 配置子集的内核
 
 用法：
-  sing-box [全局选项] <命令> [命令选项]
+  CrashCore [全局选项] <命令> [命令选项]
 
 命令：
   run          启动内核
@@ -133,7 +133,7 @@ fn load_config(options: &Options) -> anyhow::Result<config::Config> {
 
 fn print_version() {
     let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
-    println!("sing-box version {VERSION}");
+    println!("CrashCore-Rs version {KERNEL_VERSION}");
     println!();
     println!("Environment: rust kernel {KERNEL_VERSION} {target}");
     println!("Tags: with_hysteria2,with_tproxy,with_fakeip,with_srs,with_sniff");
