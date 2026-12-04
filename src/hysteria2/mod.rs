@@ -6,6 +6,7 @@
 //!
 //! 端口跳跃（server_ports）按用户决定不做。
 
+pub mod brutal;
 pub mod client;
 pub mod packet;
 pub mod protocol;

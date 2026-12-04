@@ -273,8 +273,25 @@ else
     fail "hysteria2 UDP 并发（$CONCURRENT/8）"
 fi
 
+# 9) 断线重连：重启服务端后，客户端应丢弃失效的 QUIC 连接并重新握手
+kill "$SB_PID" 2>/dev/null
+sleep 0.3
+"$SB_BIN" run -c "$WORK/server/config.json" >> "$WORK/server/server.log" 2>&1 &
+SB_PID=$!
+sleep 1
+RECONNECT_BODY=$(ip netns exec "$CLI_NS" curl -s -m 30 http://10.98.0.1:18080/reconnect 2>/dev/null)
+AUTH_COUNT=$(grep -c "hysteria2: authenticated" "$WORK/crashcore.log")
+if [ "$RECONNECT_BODY" = "hy2-ok" ] && [ "$AUTH_COUNT" -ge 2 ] \
+    && grep -q "reconnecting" "$WORK/crashcore.log" \
+    && grep -q "congestion control = brutal" "$WORK/crashcore.log"; then
+    pass "断线重连：失效连接被丢弃、重新握手并恢复转发（Brutal 生效）"
+else
+    fail "断线重连（body=$RECONNECT_BODY auth=$AUTH_COUNT）"
+fi
+
 # 日志确认
 if grep -q "hysteria2: authenticated" "$WORK/crashcore.log" \
+    && grep -q "congestion control = brutal (rate=" "$WORK/crashcore.log" \
     && grep -q "tcp stream to 10.98.0.1:18080 established" "$WORK/crashcore.log" \
     && grep -q "udp session .* opened to 10.98.0.1:18081" "$WORK/crashcore.log" \
     && grep -q "inbound connection to 10.98.0.1:18080" "$WORK/server/server.log"; then

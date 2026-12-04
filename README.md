@@ -11,7 +11,7 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 | 模块 | 实现 |
 |---|---|
 | 入站 | `tproxy`（TCP + UDP，IPv4，原始目的地址 / `SO_MARK` / UDP 透明写回）、`direct`（DNS 劫持口，TCP+UDP）、`mixed`（**HTTP 代理 + SOCKS5**，同一端口按首字节分流；HTTP CONNECT/普通 HTTP 转发、SOCKS5 CONNECT/UDP ASSOCIATE，可选用户名密码认证） |
-| 出站 | `hysteria2`（QUIC + h3 鉴权 + TLS + TCP 流转发 + UDP datagram 含分片/重组已完成；Brutal/salamander 进行中，端口跳跃不做）、`direct`、`block`、`selector` |
+| 出站 | `hysteria2`（QUIC + h3 鉴权 + TLS + TCP/UDP + **Brutal 拥塞控制** + TLS 会话恢复/0-RTT + 自动重连；salamander 混淆与端口跳跃不做）、`direct`、`block`、`selector` |
 | DNS | UDP/TCP/**DoT/DoH** 上游、`fakeip`（分配/反查/TTL 改写）、`hosts`（path + predefined）、`domain`/`domain_suffix`/`domain_keyword`/`domain_regex`、本地 `.srs` 规则集、`ip_accept_any` 地址限制、缓存（`independent_cache`/TTL）、`reverse_mapping`、IPv4-only 策略 |
 | 路由 | `hijack-dns`、`sniff`（TCP：TLS SNI / HTTP Host；UDP：**QUIC Initial SNI**，含跨包 ClientHello 重组与陈旧 fake-ip 覆盖）、`route`/`reject` 动作、`final`（CN 分流由 iptables ipset 负责，内核不参与） |
 | 平台 | IPv4-only、musl 静态、aarch64（iKuai） |
@@ -28,7 +28,7 @@ sing-box 兼容内核的 **Rust 重写（子集）**，目标是替换 iKuai arm
 | M4 | sniff：TLS ClientHello SNI / HTTP Host，按规则位置嗅探、字节回填、protocol/domain 条件 | ✅ 完成 |
 | M5a | hysteria2 阶段 1：QUIC(quinn) + TLS(ALPN h3) + h3 鉴权 + TCP 流转发 | ✅ 完成 |
 | M5b | hysteria2 阶段 2：UDP datagram（会话 ID、分片/重组、多流并发） | ✅ 完成 |
-| M5c | hysteria2 阶段 3：Brutal/salamander/0-RTT | ⏭️ 裁剪（用户已确认不补：生产节点未启用；端口跳跃不做） |
+| M5c | hysteria2 阶段 3：Brutal 拥塞控制 + TLS 会话恢复/0-RTT | ✅ 完成（0.11.0）；salamander 混淆/端口跳跃不做（生产未启用） |
 | M6a | DNS 上游补齐 TCP/DoT/DoH（生产管理器实际用 DoH 的 alidns，行为等价必需） | ✅ 完成 |
 | M6b | 整机替换 Go 内核：管理器配置改动、真机切换、性能与内存对比 | ✅ 完成 |
 | M8 | 管理器发行资产切换为 CrashCore-Rs（ShellCrash-Rs 2.1.1） | ✅ 完成 |
@@ -169,6 +169,9 @@ tools/test-mixed.sh
 # QUIC SNI 嗅探端到端测试（官方 sing-box 真实抓包向量）：
 # 多包 ClientHello 嗅探 / 域名 reject / 陈旧 fake-ip 覆盖 / 非 QUIC 不阻塞
 tools/test-quic-sniff.sh
+
+# QUIC 0-RTT 集成测试（自带 quinn 测试服务端，验证会话恢复 + 0-RTT 数据）
+cargo test --test quic_0rtt
 ```
 
 端到端测试拓扑：
@@ -221,7 +224,8 @@ src/hysteria2/mod.rs       hysteria2 出站（M5）
 src/hysteria2/client.rs    QUIC 连接复用、h3 鉴权、TCP 流转发
 src/hysteria2/protocol.rs  hysteria2 线协议（varint/TCP 帧/认证头/UDP 帧）
 src/hysteria2/packet.rs    UDP 数据报分片与重组（10s 超时、防重放/重复片）
-src/hysteria2/tls.rs       rustls 配置（insecure / webpki roots / ALPN）
+src/hysteria2/brutal.rs    Brutal 拥塞控制（固定速率 + ACK 率补偿 + Reno fallback）
+src/tls_client.rs          rustls 配置（insecure / webpki roots / ALPN / 会话票据）
 tools/build.sh             本地交叉编译
 tools/pack.sh              运行包打包
 tools/test-tproxy.sh       netns 端到端测试
@@ -243,7 +247,11 @@ docs/scope.md              功能清单、难度评估、里程碑
 - `mixed` 的 SOCKS5 UDP ASSOCIATE 只接受与 TCP 控制连接同 IP 的客户端，不支持 FRAG 分片。
 - 服务端先说话的端口（25/465/587/143/993/110/995）跳过嗅探。
 - hysteria2 已实现 TCP + UDP（含 ≥1.2KB 数据报的分片/重组，QUIC 流量可正常通过）；
-  Brutal 拥塞控制、salamander 混淆、0-RTT 尚未实现（阶段 3），端口跳跃按用户决定不做。
+  **Brutal 拥塞控制**已实现（速率取 auth 响应的服务端接收带宽，服务端要求自动探测时回退 Reno）；
+  **TLS 会话恢复 / 0-RTT**已实现（复用同一份 TLS 配置的会话票据；服务端开启 0-RTT 时生效，
+  官方 sing-box 服务端未开启 `Allow0RTT`，此时自动回退完整握手，不影响功能）；
+  单个 QUIC 连接复用于所有 TCP/UDP 流，缓存连接失效会自动丢弃并重连一次；
+  salamander 混淆与端口跳跃按用户决定不做。
 - UDP 单条数据报上限 4096 字节（与 hysteria2 协议一致）。
 - DNS 上游支持 `udp`/`tcp`/`tls`(DoT)/`https`(DoH)；DNS 服务器的 `detour`（经代理查询）
   暂不支持，会记 warning 后直连查询；fakeip 只有 IPv4 段（`inet6_range` 忽略）。

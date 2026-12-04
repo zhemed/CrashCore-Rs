@@ -21,10 +21,13 @@ use crate::log;
 use crate::net;
 use crate::outbound::{Endpoint, UdpReturn};
 
+use super::brutal::{BrutalConfig, BrutalControllerFactory};
 use super::packet::{self, UdpDefragger};
 use super::protocol::{self, UdpMessage};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// 等待服务端 TCP 响应帧的超时：超时说明缓存的 QUIC 连接已经失效，需要重连。
+const TCP_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const STREAM_RECEIVE_WINDOW: u64 = 8 * 1024 * 1024;
@@ -54,6 +57,11 @@ pub struct Hysteria2Options {
 }
 
 impl Hysteria2Options {
+    /// 客户端上行带宽（bytes/s），用于 Brutal 初始速率与 auth 上报。
+    pub fn send_bps(&self) -> u64 {
+        u64::from(self.up_mbps) * MBPS_TO_BPS
+    }
+
     pub fn from_config(outbound: &config::Outbound, default_mark: u32) -> Result<Self> {
         if outbound.server.is_empty() {
             bail!("hysteria2 outbound requires server");
@@ -138,18 +146,29 @@ impl Hysteria2Connection {
 pub struct Hysteria2Client {
     options: Hysteria2Options,
     state: tokio::sync::Mutex<Option<Arc<Hysteria2Connection>>>,
+    /// TLS/QUIC 客户端配置（含会话票据缓存）：跨重连复用，支持 TLS 恢复与 0-RTT。
+    client_config: tokio::sync::Mutex<Option<quinn::ClientConfig>>,
+    /// Brutal 拥塞控制的实时速率（bytes/s；0 = Reno fallback）。
+    brutal: BrutalConfig,
 }
 
 impl Hysteria2Client {
     pub fn new(options: Hysteria2Options) -> Arc<Self> {
+        let brutal = BrutalConfig::new(options.send_bps());
         Arc::new(Self {
             options,
             state: tokio::sync::Mutex::new(None),
+            client_config: tokio::sync::Mutex::new(None),
+            brutal,
         })
     }
 
     pub fn options(&self) -> &Hysteria2Options {
         &self.options
+    }
+
+    pub fn brutal_rate(&self) -> u64 {
+        self.brutal.rate()
     }
 
     async fn server_address(&self, resolver: &Resolver) -> Result<SocketAddr> {
@@ -179,11 +198,13 @@ impl Hysteria2Client {
     }
 
     fn build_client_config(&self) -> Result<quinn::ClientConfig> {
-        let rustls_config = crate::tls_client::build_client_config(
+        let mut rustls_config = crate::tls_client::build_client_config(
             &self.options.server_name,
             self.options.insecure,
             &self.options.alpn,
         )?;
+        // 允许 QUIC 0-RTT：rustls 需要显式开启，quinn 才会在会话恢复时尝试 0-RTT。
+        rustls_config.enable_early_data = true;
         let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_config)
             .context("build quinn crypto config")?;
         let mut client_config = quinn::ClientConfig::new(Arc::new(quic_crypto));
@@ -204,6 +225,10 @@ impl Hysteria2Client {
                 .try_into()
                 .context("hysteria2 connection window")?,
         );
+        // Brutal 拥塞控制：速率可在连接建立后由 auth 响应动态更新。
+        transport.congestion_controller_factory(Arc::new(BrutalControllerFactory::new(
+            self.brutal.clone(),
+        )));
         if !self.options.udp_disabled {
             transport.datagram_receive_buffer_size(Some(1024 * 1024));
         }
@@ -211,46 +236,25 @@ impl Hysteria2Client {
         Ok(client_config)
     }
 
-    async fn connect(&self, resolver: &Resolver) -> Result<Arc<Hysteria2Connection>> {
-        if self.options.obfs.is_some() {
-            bail!("hysteria2 obfs (salamander) is not implemented yet (M5 stage 3)");
+    /// 获取（并缓存）TLS/QUIC 客户端配置：复用同一份 rustls 会话票据缓存，
+    /// 让重连走 TLS 恢复（1-RTT / 0-RTT），不再每次重新完整握手。
+    async fn client_config(&self) -> Result<quinn::ClientConfig> {
+        let mut guard = self.client_config.lock().await;
+        if let Some(config) = guard.as_ref() {
+            return Ok(config.clone());
         }
-        let server_address = self.server_address(resolver).await?;
+        let config = self.build_client_config()?;
+        *guard = Some(config.clone());
+        Ok(config)
+    }
+
+    async fn connect(&self, resolver: &Resolver) -> Result<Arc<Hysteria2Connection>> {
+        let (endpoint, connection, authenticated) = self.establish(resolver).await?;
         log::info(&format!(
-            "hysteria2: connecting to {} ({}:{})",
-            server_address, self.options.server, self.options.server_port
+            "hysteria2: authenticated (udp_enabled={}, server_rx={}, rx_auto={})",
+            authenticated.udp_enabled, authenticated.receive_bps, authenticated.rx_auto
         ));
-
-        let socket = net::create_udp_client_socket(self.options.routing_mark)
-            .context("create hysteria2 udp socket")?;
-        let runtime = Arc::new(quinn::TokioRuntime);
-        let mut endpoint =
-            quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, runtime)
-                .context("create quinn endpoint")?;
-        endpoint.set_default_client_config(self.build_client_config()?);
-
-        let server_name = if !self.options.server_name.is_empty() {
-            self.options.server_name.clone()
-        } else {
-            self.options.server.clone()
-        };
-        let connecting = endpoint
-            .connect(server_address, &server_name)
-            .with_context(|| format!("start quic connection to {server_address}"))?;
-        let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
-            .await
-            .context("quic handshake timeout")?
-            .context("quic handshake")?;
-        log::debug(&format!(
-            "hysteria2: quic connected, remote={server_address}"
-        ));
-
-        // HTTP/3 鉴权。
-        let authenticated = self.authenticate(&connection).await?;
-        log::info(&format!(
-            "hysteria2: authenticated (udp_enabled={}, server_rx={})",
-            authenticated.udp_enabled, authenticated.receive_bps
-        ));
+        self.apply_brutal_control(&authenticated);
         let udp_datagram_size = if authenticated.udp_enabled {
             connection.max_datagram_size()
         } else {
@@ -281,6 +285,106 @@ impl Hysteria2Client {
             udp_datagram_size,
             _datagram_task: datagram_task,
         }))
+    }
+
+    /// 建立 QUIC 连接并完成 h3 鉴权。
+    ///
+    /// 会话票据缓存复用后可尝试 0-RTT；若服务端拒绝 0-RTT（鉴权失败），
+    /// 自动回退一次完整握手，保证正确性。
+    async fn establish(
+        &self,
+        resolver: &Resolver,
+    ) -> Result<(quinn::Endpoint, quinn::Connection, AuthResult)> {
+        let mut allow_0rtt = true;
+        loop {
+            let (endpoint, connection, used_0rtt) =
+                self.establish_connection(resolver, allow_0rtt).await?;
+            match self.authenticate(&connection).await {
+                Ok(authenticated) => return Ok((endpoint, connection, authenticated)),
+                Err(err) if used_0rtt => {
+                    log::warn(&format!(
+                        "hysteria2: 0-RTT authentication failed ({err:#}), retrying with full handshake"
+                    ));
+                    connection.close(0u32.into(), b"0-rtt rejected");
+                    drop(endpoint);
+                    if allow_0rtt {
+                        allow_0rtt = false;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    /// 只负责 QUIC 连接（不鉴权），返回是否使用了 0-RTT。
+    async fn establish_connection(
+        &self,
+        resolver: &Resolver,
+        allow_0rtt: bool,
+    ) -> Result<(quinn::Endpoint, quinn::Connection, bool)> {
+        if self.options.obfs.is_some() {
+            bail!("hysteria2 obfs (salamander) is not implemented yet (M5 stage 3)");
+        }
+        let server_address = self.server_address(resolver).await?;
+        log::info(&format!(
+            "hysteria2: connecting to {} ({}:{})",
+            server_address, self.options.server, self.options.server_port
+        ));
+
+        let socket = net::create_udp_client_socket(self.options.routing_mark)
+            .context("create hysteria2 udp socket")?;
+        let runtime = Arc::new(quinn::TokioRuntime);
+        let mut endpoint =
+            quinn::Endpoint::new(quinn::EndpointConfig::default(), None, socket, runtime)
+                .context("create quinn endpoint")?;
+        let client_config = self.client_config().await?;
+        endpoint.set_default_client_config(client_config.clone());
+
+        let server_name = if !self.options.server_name.is_empty() {
+            self.options.server_name.clone()
+        } else {
+            self.options.server.clone()
+        };
+        let connecting = endpoint
+            .connect_with(client_config, server_address, &server_name)
+            .with_context(|| format!("start quic connection to {server_address}"))?;
+
+        let (connection, used_0rtt) = if allow_0rtt {
+            match connecting.into_0rtt() {
+                Ok((connection, accepted)) => {
+                    log::debug("hysteria2: attempting 0-RTT (session resumption)");
+                    tokio::spawn(async move {
+                        if accepted.await {
+                            log::debug("hysteria2: 0-RTT accepted by server");
+                        } else {
+                            log::warn("hysteria2: 0-RTT rejected by server");
+                        }
+                    });
+                    (connection, true)
+                }
+                Err(connecting) => (
+                    tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
+                        .await
+                        .context("quic handshake timeout")?
+                        .context("quic handshake")?,
+                    false,
+                ),
+            }
+        } else {
+            (
+                tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
+                    .await
+                    .context("quic handshake timeout")?
+                    .context("quic handshake")?,
+                false,
+            )
+        };
+        log::debug(&format!(
+            "hysteria2: quic connected, remote={server_address}, 0-rtt={used_0rtt}"
+        ));
+        Ok((endpoint, connection, used_0rtt))
     }
 
     async fn authenticate(&self, connection: &quinn::Connection) -> Result<AuthResult> {
@@ -328,27 +432,99 @@ impl Hysteria2Client {
             .and_then(|value| value.to_str().ok())
             .map(|value| value.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
-        let server_rx = response
+        let cc_rx = response
             .headers()
             .get(protocol::HEADER_CC_RX)
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.parse::<u64>().ok())
-            .unwrap_or(0);
+            .unwrap_or("");
+        let (server_rx, rx_auto) = if cc_rx.eq_ignore_ascii_case("auto") {
+            (0, true)
+        } else {
+            (cc_rx.parse::<u64>().unwrap_or(0), false)
+        };
         Ok(AuthResult {
             udp_enabled,
             receive_bps: server_rx,
+            rx_auto,
             keepalive: send_request,
             driver,
         })
     }
 
+    /// 根据 auth 响应设置 Brutal 速率（对齐 sing-quic 的 actualTx 规则）。
+    ///
+    /// - `server_rx` 为服务端接收带宽（0 = 未配置），客户端上报的 `up_mbps` 是上限；
+    /// - 服务端明确要求自动探测（`rx_auto`）或速率不可用时，退化为 Reno fallback。
+    fn apply_brutal_control(&self, authenticated: &AuthResult) {
+        let send_bps = self.options.send_bps();
+        let mut actual_tx = authenticated.receive_bps;
+        if actual_tx == 0 || actual_tx > send_bps {
+            actual_tx = send_bps;
+        }
+        let rate = if !authenticated.rx_auto && actual_tx > 0 {
+            actual_tx
+        } else {
+            0
+        };
+        self.brutal.set_rate(rate);
+        if rate > 0 {
+            log::info(&format!(
+                "hysteria2: congestion control = brutal (rate={} B/s, server_rx={}, rx_auto={})",
+                rate, authenticated.receive_bps, authenticated.rx_auto
+            ));
+        } else {
+            log::info(&format!(
+                "hysteria2: congestion control = reno fallback (server requests auto bandwidth, server_rx={}, rx_auto={})",
+                authenticated.receive_bps, authenticated.rx_auto
+            ));
+        }
+    }
+
+    /// 丢弃缓存的 QUIC 连接（仅当它仍是当前连接时），让下一次调用重新握手。
+    fn invalidate_connection(&self, connection: &Arc<Hysteria2Connection>) {
+        // 这里用同步 try_lock：调用方通常不持有 state 锁；拿不到就交给下一个请求处理。
+        if let Ok(mut guard) = self.state.try_lock() {
+            if let Some(current) = guard.as_ref() {
+                if Arc::ptr_eq(current, connection) {
+                    log::debug("hysteria2: cached QUIC connection invalidated, will reconnect");
+                    *guard = None;
+                }
+            }
+        }
+    }
+
     /// 通过隧道建立一条 TCP 连接。
+    ///
+    /// 缓存的 QUIC 连接可能已被对端关闭但本地尚未感知；开流/等待响应失败时
+    /// 丢弃缓存并重连一次（连接复用 + 快速恢复）。
     pub async fn dial_tcp(
         &self,
         destination: &Endpoint,
         resolver: &Resolver,
     ) -> Result<Hysteria2Stream> {
-        let connection = self.connection(resolver).await?;
+        let mut attempt = 0;
+        loop {
+            let connection = self.connection(resolver).await?;
+            match self.dial_tcp_on(&connection, destination).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) if attempt == 0 => {
+                    log::warn(&format!(
+                        "hysteria2: tcp stream to {destination} failed ({err:#}), reconnecting"
+                    ));
+                    self.invalidate_connection(&connection);
+                    attempt += 1;
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    async fn dial_tcp_on(
+        &self,
+        connection: &Arc<Hysteria2Connection>,
+        destination: &Endpoint,
+    ) -> Result<Hysteria2Stream> {
         let (mut send, recv) = connection
             .connection
             .open_bi()
@@ -361,9 +537,13 @@ impl Hysteria2Client {
             .await
             .context("hysteria2: write tcp request")?;
         let mut response_stream = recv;
-        let response = protocol::read_tcp_response(&mut response_stream)
-            .await
-            .context("hysteria2: read tcp response")?;
+        let response = tokio::time::timeout(
+            TCP_REPLY_TIMEOUT,
+            protocol::read_tcp_response(&mut response_stream),
+        )
+        .await
+        .context("hysteria2: tcp response timeout")?
+        .context("hysteria2: read tcp response")?;
         if !response.ok {
             bail!("hysteria2 remote error: {}", response.message);
         }
@@ -380,6 +560,7 @@ impl Hysteria2Client {
 struct AuthResult {
     udp_enabled: bool,
     receive_bps: u64,
+    rx_auto: bool,
     keepalive: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
     driver: tokio::task::JoinHandle<()>,
 }
