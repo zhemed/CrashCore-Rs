@@ -97,7 +97,7 @@ async fn handle_connect(
     if !request.body_prefix.is_empty() {
         upstream.write_all(&request.body_prefix).await?;
     }
-    log::info(&format!(
+    log::debug(&format!(
         "inbound connection from {peer} to {destination} using inbound[{tag}] (http)"
     ));
     let _ = crate::net::relay(&mut stream, &mut upstream).await;
@@ -150,7 +150,7 @@ async fn handle_forward(
     if !request.body_prefix.is_empty() {
         upstream.write_all(&request.body_prefix).await?;
     }
-    log::info(&format!(
+    log::debug(&format!(
         "inbound connection from {peer} to {destination} using inbound[{tag}] (http)"
     ));
     let _ = crate::net::relay(&mut stream, &mut upstream).await;

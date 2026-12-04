@@ -1,10 +1,17 @@
 //! rustls 客户端配置：ALPN、insecure 校验、SNI（hysteria2 与 DNS over TLS/HTTPS 共用）。
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use anyhow::{Context, Result};
 use quinn::rustls;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+
+/// 已构建的 rustls 客户端配置缓存。
+///
+/// DNS DoH/DoT 每次查询都会调用构建函数；重建 112 张根证书信任库开销不小，
+/// 配置本身只与 (insecure, alpn) 有关，缓存后可消除每次查询的固定 CPU。
+static CONFIG_CACHE: OnceLock<Mutex<HashMap<String, Arc<rustls::ClientConfig>>>> = OnceLock::new();
 
 /// 跳过证书校验（对应配置 `tls.insecure: true`，管理器会默认强制开启）。
 #[derive(Debug)]
@@ -112,6 +119,24 @@ pub fn build_client_config(
     Ok(config)
 }
 
+/// 构建（并缓存）rustls 客户端配置；返回 Arc 便于 tokio-rustls 复用。
+pub fn build_client_config_cached(
+    server_name: &str,
+    insecure: bool,
+    alpn: &[String],
+) -> Result<Arc<rustls::ClientConfig>> {
+    let key = format!("{insecure}|{}", alpn.join(","));
+    let cache = CONFIG_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(config) = cache.lock().ok().and_then(|cache| cache.get(&key).cloned()) {
+        return Ok(config);
+    }
+    let config = Arc::new(build_client_config(server_name, insecure, alpn)?);
+    if let Ok(mut cache) = cache.lock() {
+        cache.insert(key, config.clone());
+    }
+    Ok(config)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -126,6 +151,13 @@ mod tests {
     fn custom_alpn_is_respected() {
         let config = build_client_config("example.com", true, &["h3".to_string()]).unwrap();
         assert_eq!(config.alpn_protocols, vec![b"h3".to_vec()]);
+    }
+
+    #[test]
+    fn cached_config_is_reused() {
+        let first = build_client_config_cached("example.com", true, &["h2".to_string()]).unwrap();
+        let second = build_client_config_cached("example.com", true, &["h2".to_string()]).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
     }
 
     #[test]

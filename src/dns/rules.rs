@@ -128,8 +128,18 @@ impl DnsRule {
             index,
             inbound: rule.inbound.0.clone(),
             domain: rule.domain.0.clone(),
-            domain_suffix: rule.domain_suffix.0.clone(),
-            domain_keyword: rule.domain_keyword.0.clone(),
+            domain_suffix: rule
+                .domain_suffix
+                .0
+                .iter()
+                .map(|item| item.to_ascii_lowercase())
+                .collect(),
+            domain_keyword: rule
+                .domain_keyword
+                .0
+                .iter()
+                .map(|item| item.to_ascii_lowercase())
+                .collect(),
             domain_regex,
             rule_set: rule.rule_set.0.clone(),
             query_type,
@@ -166,7 +176,7 @@ impl DnsRule {
             && !self
                 .domain_keyword
                 .iter()
-                .any(|keyword| domain.contains(&keyword.to_ascii_lowercase()))
+                .any(|keyword| domain.contains(keyword.as_str()))
         {
             return false;
         }
@@ -238,9 +248,20 @@ impl DnsRule {
 }
 
 /// 域名后缀匹配：`example.com` 命中 `example.com` 与 `*.example.com`。
+///
+/// 零分配（域名小写化由调用方保证，比较用 ASCII 忽略大小写）；
+/// 旧实现每个后缀都 `to_ascii_lowercase` + `format!`，一次未命中的查询会放大成上百次分配。
 pub fn domain_suffix_match(domain: &str, suffix: &str) -> bool {
-    let suffix = suffix.to_ascii_lowercase();
-    domain == suffix || domain.ends_with(&format!(".{suffix}"))
+    let domain = domain.as_bytes();
+    let suffix = suffix.as_bytes();
+    if suffix.is_empty() || domain.len() < suffix.len() {
+        return false;
+    }
+    let start = domain.len() - suffix.len();
+    if !domain[start..].eq_ignore_ascii_case(suffix) {
+        return false;
+    }
+    domain.len() == suffix.len() || domain[start - 1] == b'.'
 }
 
 pub fn parse_query_type(text: &str) -> Result<u16> {

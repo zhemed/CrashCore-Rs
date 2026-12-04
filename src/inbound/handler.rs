@@ -14,7 +14,7 @@ pub async fn handle_tcp(router: Arc<Router>, mut meta: ConnMeta, mut stream: Tcp
     let (decision, prefetched) = router.decide_tcp(&mut meta, &mut stream).await;
     match decision {
         RouteDecision::HijackDns => {
-            log::info(&format!(
+            log::debug(&format!(
                 "hijack dns over tcp from {} via inbound[{}]",
                 meta.source, meta.inbound
             ));

@@ -201,7 +201,7 @@ async fn handle_connect(
         SocketAddr::from(([0, 0, 0, 0], 0)),
     )
     .await?;
-    log::info(&format!(
+    log::debug(&format!(
         "inbound connection from {peer} to {destination} using inbound[{tag}] (socks5)"
     ));
     let _ = crate::net::relay(&mut stream, &mut upstream).await;

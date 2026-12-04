@@ -29,20 +29,33 @@ pub fn timestamp() -> String {
     format!("{} {}", now.format("%z"), now.format("%Y-%m-%d %H:%M:%S"))
 }
 
+/// 直接写 stderr（不 panic）：日志写失败（例如磁盘满/管道断开）绝不能导致进程退出。
+pub fn write_raw(text: &str) {
+    use std::io::Write;
+    let stderr = std::io::stderr();
+    let mut lock = stderr.lock();
+    let _ = lock.write_all(text.as_bytes());
+    let _ = lock.flush();
+}
+
 fn emit(level: u8, name: &str, message: &str) {
     if level < LEVEL.load(Ordering::Relaxed) {
         return;
     }
+    use std::fmt::Write as _;
+    let mut line = String::with_capacity(48 + name.len() + message.len());
     if TIMESTAMP.load(Ordering::Relaxed) {
         let now = chrono::Local::now();
-        eprintln!(
+        let _ = writeln!(
+            line,
             "{} {} {name} {message}",
             now.format("%z"),
             now.format("%Y-%m-%d %H:%M:%S")
         );
     } else {
-        eprintln!("{name} {message}");
+        let _ = writeln!(line, "{name} {message}");
     }
+    write_raw(&line);
 }
 
 pub fn trace(message: &str) {

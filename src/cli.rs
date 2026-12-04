@@ -170,6 +170,12 @@ fn command_check(options: &Options) -> i32 {
     };
     match validate::validate(&config) {
         Ok(()) => {
+            // 真正加载一遍本地 .srs：validate 只查路径，无法发现文件损坏/格式错误，
+            // 否则 run 阶段才 panic/退出，管理器会陷入重启循环。
+            if let Err(err) = crate::ruleset::RuleSetStore::load(&config.route) {
+                eprintln!("error: {err:#}");
+                return 1;
+            }
             println!("configuration is valid");
             0
         }

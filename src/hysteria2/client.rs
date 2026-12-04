@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -26,7 +26,11 @@ use super::packet::{self, UdpDefragger};
 use super::protocol::{self, UdpMessage};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-/// 等待服务端 TCP 响应帧的超时；超时说明缓存的 QUIC 连接已失效（会关闭连接，下次请求重连）。
+/// h3 鉴权（含 0-RTT 重试）的超时。
+const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+/// 建立连接（DNS + QUIC + 鉴权）的总超时。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
+/// 等待服务端 TCP 响应帧的超时；超时只让当前流失败并把连接标记为不健康。
 const TCP_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
@@ -116,6 +120,14 @@ impl Hysteria2Options {
     }
 }
 
+/// 单调时钟基准（毫秒），用于判断连接是否长时间没有任何成功活动。
+fn monotonic_millis() -> u64 {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
+}
+
 /// 一条已经完成鉴权、可复用的 QUIC 连接。
 pub struct Hysteria2Connection {
     _endpoint: quinn::Endpoint,
@@ -128,6 +140,12 @@ pub struct Hysteria2Connection {
     next_session_id: Arc<AtomicU32>,
     udp_datagram_size: Option<usize>,
     _datagram_task: Option<tokio::task::JoinHandle<()>>,
+    /// 连续 TCP 响应超时次数：达到阈值才判定连接不健康（单个慢目标不应触发重连）。
+    consecutive_timeouts: AtomicU32,
+    /// 最近一次 TCP 流成功收到响应帧的时间（单调毫秒）。
+    last_success_ms: std::sync::atomic::AtomicU64,
+    /// 异常计数阈值。
+    unhealthy: AtomicBool,
 }
 
 impl Hysteria2Connection {
@@ -138,7 +156,29 @@ impl Hysteria2Connection {
 
 impl Hysteria2Connection {
     fn is_alive(&self) -> bool {
-        self.connection.close_reason().is_none()
+        !self.unhealthy.load(Ordering::Relaxed) && self.connection.close_reason().is_none()
+    }
+
+    /// 记录一次 TCP 响应超时；连续多次才判定连接不健康（避免慢目标引发重连风暴）。
+    fn note_stream_timeout(&self, reason: &str) {
+        let count = self.consecutive_timeouts.fetch_add(1, Ordering::Relaxed) + 1;
+        // 长时间没有成功流量 + 本次超时：很可能是连接已死（服务端重启/链路切换），
+        // 立即标记不健康让下一次请求重连；否则按连续超时次数判断，避免慢目标引发重连风暴。
+        let idle_ms =
+            monotonic_millis().saturating_sub(self.last_success_ms.load(Ordering::Relaxed));
+        let stale = idle_ms > 5_000;
+        if (stale || count >= 3) && !self.unhealthy.swap(true, Ordering::Relaxed) {
+            log::warn(&format!(
+                "hysteria2: QUIC connection marked unhealthy ({reason}, idle={idle_ms}ms, timeouts={count}); next request will reconnect"
+            ));
+        }
+    }
+
+    /// 任意 TCP 流成功收到响应帧后重置异常计数。
+    fn note_stream_success(&self) {
+        self.consecutive_timeouts.store(0, Ordering::Relaxed);
+        self.last_success_ms
+            .store(monotonic_millis(), Ordering::Relaxed);
     }
 }
 
@@ -150,6 +190,12 @@ pub struct Hysteria2Client {
     client_config: tokio::sync::Mutex<Option<quinn::ClientConfig>>,
     /// Brutal 拥塞控制的实时速率（bytes/s；0 = Reno fallback）。
     brutal: BrutalConfig,
+    /// 单飞建连锁：同一时刻只允许一个协程建连，其它请求等待结果。
+    connect_lock: tokio::sync::Mutex<()>,
+    /// 建连完成（成功或失败）时唤醒等待者。
+    connect_notify: tokio::sync::Notify,
+    /// 最近一次建连失败（时间 + 错误摘要），用于把错误共享给同一批等待者。
+    connect_error: tokio::sync::Mutex<Option<(std::time::Instant, String)>>,
 }
 
 impl Hysteria2Client {
@@ -160,6 +206,9 @@ impl Hysteria2Client {
             state: tokio::sync::Mutex::new(None),
             client_config: tokio::sync::Mutex::new(None),
             brutal,
+            connect_lock: tokio::sync::Mutex::new(()),
+            connect_notify: tokio::sync::Notify::new(),
+            connect_error: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -184,17 +233,61 @@ impl Hysteria2Client {
         Ok(SocketAddr::new(*address, self.options.server_port))
     }
 
+    /// 获取可复用的 QUIC 连接；连接失效时单飞重建，避免并发请求各自握手/重试。
     async fn connection(&self, resolver: &Resolver) -> Result<Arc<Hysteria2Connection>> {
-        let mut guard = self.state.lock().await;
-        if let Some(connection) = guard.as_ref() {
-            if connection.is_alive() {
-                return Ok(connection.clone());
+        loop {
+            if let Some(connection) = self.state.lock().await.as_ref() {
+                if connection.is_alive() {
+                    return Ok(connection.clone());
+                }
+                log::debug("hysteria2: reconnecting (previous QUIC connection closed)");
             }
-            log::debug("hysteria2: reconnecting (previous QUIC connection closed)");
+
+            // 只有拿到 connect_lock 的协程负责建连；其它协程等通知。
+            let Ok(_connector) = self.connect_lock.try_lock() else {
+                tokio::select! {
+                    _ = self.connect_notify.notified() => {}
+                    _ = tokio::time::sleep(Duration::from_secs(CONNECT_TIMEOUT.as_secs() + 2)) => {}
+                }
+                // 同一批等待者共享最近一次失败，避免失败风暴时各自重试。
+                if let Some((at, message)) = self.connect_error.lock().await.as_ref() {
+                    if at.elapsed() < Duration::from_secs(2) {
+                        return Err(anyhow::anyhow!("{message}"));
+                    }
+                }
+                continue;
+            };
+
+            // 拿到建连锁后再确认一次（前一个建连者可能刚刚成功）。
+            if let Some(connection) = self.state.lock().await.as_ref() {
+                if connection.is_alive() {
+                    return Ok(connection.clone());
+                }
+            }
+            log::debug("hysteria2: establishing new QUIC connection (single-flight)");
+            let result = tokio::time::timeout(CONNECT_TIMEOUT, self.connect(resolver)).await;
+            let result = match result {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::anyhow!(
+                    "hysteria2: connect timeout after {}s",
+                    CONNECT_TIMEOUT.as_secs()
+                )),
+            };
+            match result {
+                Ok(connection) => {
+                    *self.state.lock().await = Some(connection.clone());
+                    *self.connect_error.lock().await = None;
+                    self.connect_notify.notify_waiters();
+                    return Ok(connection);
+                }
+                Err(err) => {
+                    *self.connect_error.lock().await =
+                        Some((std::time::Instant::now(), format!("{err:#}")));
+                    self.connect_notify.notify_waiters();
+                    return Err(err);
+                }
+            }
         }
-        let connection = self.connect(resolver).await?;
-        *guard = Some(connection.clone());
-        Ok(connection)
     }
 
     fn build_client_config(&self) -> Result<quinn::ClientConfig> {
@@ -284,6 +377,9 @@ impl Hysteria2Client {
             next_session_id: Arc::new(AtomicU32::new(0)),
             udp_datagram_size,
             _datagram_task: datagram_task,
+            consecutive_timeouts: AtomicU32::new(0),
+            last_success_ms: std::sync::atomic::AtomicU64::new(monotonic_millis()),
+            unhealthy: AtomicBool::new(false),
         }))
     }
 
@@ -299,7 +395,15 @@ impl Hysteria2Client {
         loop {
             let (endpoint, connection, used_0rtt) =
                 self.establish_connection(resolver, allow_0rtt).await?;
-            match self.authenticate(&connection).await {
+            let auth_result =
+                match tokio::time::timeout(AUTH_TIMEOUT, self.authenticate(&connection)).await {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow::anyhow!(
+                        "hysteria2: authentication timeout after {}s",
+                        AUTH_TIMEOUT.as_secs()
+                    )),
+                };
+            match auth_result {
                 Ok(authenticated) => return Ok((endpoint, connection, authenticated)),
                 Err(err) if used_0rtt => {
                     log::warn(&format!(
@@ -540,7 +644,7 @@ impl Hysteria2Client {
         Ok(Hysteria2Stream {
             send,
             recv,
-            connection: connection.connection.clone(),
+            owner: connection.clone(),
             response_timeout: Box::pin(tokio::time::sleep(TCP_REPLY_TIMEOUT)),
             response: ResponseState::Pending,
             response_buffer: Vec::new(),
@@ -588,10 +692,14 @@ impl Hysteria2Client {
         log::debug(&format!(
             "hysteria2: udp session {session_id} opened to {destination}"
         ));
+        let destination = protocol::format_endpoint(destination);
+        let mut address_length_varint = Vec::with_capacity(3);
+        protocol::append_varint(&mut address_length_varint, destination.len() as u64);
         Ok(Hysteria2UdpSession {
             connection,
             session_id,
-            destination: protocol::format_endpoint(destination),
+            destination,
+            address_length_varint,
             packet_id: AtomicU16::new(0),
             max_datagram_size: datagram_size,
         })
@@ -638,11 +746,34 @@ pub struct Hysteria2UdpSession {
     connection: Arc<Hysteria2Connection>,
     session_id: u32,
     destination: String,
+    /// 目标地址编码后的长度 varint（预计算，避免每包重新编码）。
+    address_length_varint: Vec<u8>,
     packet_id: AtomicU16,
     max_datagram_size: usize,
 }
 
 impl Hysteria2UdpSession {
+    /// 构造一个 UDP 消息帧（header + payload 一次成包，避免中间 UdpMessage clone）。
+    fn build_datagram(
+        &self,
+        packet_id: u16,
+        fragment_id: u8,
+        fragment_count: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(
+            8 + self.address_length_varint.len() + self.destination.len() + payload.len(),
+        );
+        out.extend_from_slice(&self.session_id.to_be_bytes());
+        out.extend_from_slice(&packet_id.to_be_bytes());
+        out.push(fragment_id);
+        out.push(fragment_count);
+        out.extend_from_slice(&self.address_length_varint);
+        out.extend_from_slice(self.destination.as_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
     pub async fn send(&self, payload: &[u8]) -> std::io::Result<()> {
         if payload.len() > packet::MAX_DATAGRAM_DATA {
             return Err(std::io::Error::new(
@@ -651,19 +782,22 @@ impl Hysteria2UdpSession {
             ));
         }
         let packet_id = self.packet_id.fetch_add(1, Ordering::Relaxed) % u16::MAX;
-        let message = UdpMessage {
-            session_id: self.session_id,
-            packet_id,
-            fragment_id: 0,
-            fragment_count: 1,
-            address: self.destination.clone(),
-            data: payload.to_vec(),
-        };
-        let fragments = packet::fragment_message(&message, self.max_datagram_size);
-        for fragment in fragments {
+        let header_size = 8 + self.address_length_varint.len() + self.destination.len();
+        let capacity = self.max_datagram_size.saturating_sub(header_size).max(1);
+        if payload.len() <= capacity {
+            let datagram = self.build_datagram(packet_id, 0, 1, payload);
             self.connection
                 .connection
-                .send_datagram(bytes::Bytes::from(fragment.serialize()))
+                .send_datagram(bytes::Bytes::from(datagram))
+                .map_err(std::io::Error::other)?;
+            return Ok(());
+        }
+        let total = payload.len().div_ceil(capacity);
+        for (index, chunk) in payload.chunks(capacity).enumerate() {
+            let datagram = self.build_datagram(packet_id, index as u8, total as u8, chunk);
+            self.connection
+                .connection
+                .send_datagram(bytes::Bytes::from(datagram))
                 .map_err(std::io::Error::other)?;
         }
         Ok(())
@@ -696,8 +830,8 @@ enum ResponseState {
 pub struct Hysteria2Stream {
     send: quinn::SendStream,
     recv: quinn::RecvStream,
-    /// 用于响应超时后关闭整条 QUIC 连接，让下一次请求重新握手。
-    connection: quinn::Connection,
+    /// 所属连接：响应超时时只标记「不健康」，不打断其他流。
+    owner: Arc<Hysteria2Connection>,
     /// TCP 响应帧等待超时（懒解析期间生效）。
     response_timeout: std::pin::Pin<Box<tokio::time::Sleep>>,
     response: ResponseState,
@@ -785,6 +919,7 @@ impl tokio::io::AsyncRead for Hysteria2Stream {
                                 this.pending = this.response_buffer[consumed..].to_vec();
                                 this.pending_offset = 0;
                                 this.response = ResponseState::Ready;
+                                this.owner.note_stream_success();
                                 continue;
                             }
                             Err(message) => {
@@ -804,12 +939,11 @@ impl tokio::io::AsyncRead for Hysteria2Stream {
                         &mut read_buffer,
                     ) {
                         std::task::Poll::Pending => {
-                            // 等响应帧超时：关闭整条 QUIC 连接，下一次请求会重新握手。
+                            // 等响应帧超时：只让当前流失败，并把连接标记为不健康（后续请求重连）。
                             if std::future::Future::poll(this.response_timeout.as_mut(), context)
                                 .is_ready()
                             {
-                                this.connection
-                                    .close(quinn::VarInt::from_u32(0), b"tcp response timeout");
+                                this.owner.note_stream_timeout("tcp response timeout");
                                 return std::task::Poll::Ready(Err(std::io::Error::new(
                                     std::io::ErrorKind::TimedOut,
                                     "hysteria2 tcp response timeout",

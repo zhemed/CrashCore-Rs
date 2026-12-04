@@ -48,7 +48,7 @@ pub async fn associate(
     );
     let relay = socket.local_addr()?;
     super::socks5::write_reply_addr(&mut control, super::socks5::REPLY_SUCCEEDED, relay).await?;
-    log::info(&format!("socks5 udp associate from {peer} relay={relay}"));
+    log::debug(&format!("socks5 udp associate from {peer} relay={relay}"));
 
     let flows: Arc<Mutex<HashMap<FlowKey, mpsc::Sender<Vec<u8>>>>> =
         Arc::new(Mutex::new(HashMap::new()));
@@ -115,17 +115,44 @@ async fn dispatch(
     destination: Endpoint,
     payload: Vec<u8>,
 ) {
-    let Some((outbound, destination)) = prepare(router.clone(), &tag, source, destination) else {
-        return;
+    // 先做便宜的 fakeip/反向映射翻译，再用翻译后的目标查流表。
+    // 之前每个数据报都要先跑完整路由决策（规则、.srs、正则），多包场景下 CPU 放大 10~100 倍。
+    let mut meta = ConnMeta {
+        inbound: tag.clone(),
+        inbound_type: "mixed".to_string(),
+        source,
+        destination,
+        origin_destination: None,
+        network: Network::Udp,
+        sniffed_domain: None,
+        sniffed_protocol: None,
     };
+    router.translate_destination(&mut meta);
+    let destination = meta.destination.clone();
     let key = (source, destination.clone());
 
-    // 已有流：直接投递。
+    // 已有流：直接投递，不再跑路由。
     let existing = flows.lock().ok().and_then(|flows| flows.get(&key).cloned());
     if let Some(sender) = existing {
         let _ = sender.try_send(payload);
         return;
     }
+
+    let outbound = match router.decide(&meta) {
+        RouteDecision::Route(outbound) => outbound,
+        RouteDecision::Reject => {
+            log::debug(&format!(
+                "socks5 udp from {source}: destination {destination} rejected by route"
+            ));
+            return;
+        }
+        RouteDecision::HijackDns => {
+            log::debug(&format!(
+                "socks5 udp from {source}: hijack-dns is not supported"
+            ));
+            return;
+        }
+    };
 
     let resolver = router.resolver_for(&outbound);
     let writer = Arc::new(UdpReturn::Framed {
@@ -183,41 +210,6 @@ async fn send_flow(
     }
     if let Ok(mut flows) = flows.lock() {
         flows.remove(&key);
-    }
-}
-
-fn prepare(
-    router: Arc<Router>,
-    tag: &str,
-    source: SocketAddr,
-    destination: Endpoint,
-) -> Option<(Arc<crate::outbound::Outbound>, Endpoint)> {
-    let mut meta = ConnMeta {
-        inbound: tag.to_string(),
-        inbound_type: "mixed".to_string(),
-        source,
-        destination,
-        origin_destination: None,
-        network: Network::Udp,
-        sniffed_domain: None,
-        sniffed_protocol: None,
-    };
-    router.translate_destination(&mut meta);
-    let destination = meta.destination.clone();
-    match router.decide(&meta) {
-        RouteDecision::Route(outbound) => Some((outbound, destination)),
-        RouteDecision::Reject => {
-            log::debug(&format!(
-                "socks5 udp from {source}: destination {destination} rejected by route"
-            ));
-            None
-        }
-        RouteDecision::HijackDns => {
-            log::debug(&format!(
-                "socks5 udp from {source}: hijack-dns is not supported"
-            ));
-            None
-        }
     }
 }
 

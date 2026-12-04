@@ -9,7 +9,7 @@ pub mod wire;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -241,6 +241,22 @@ struct QueryOptions {
     strategy: Strategy,
     rewrite_ttl: Option<u32>,
     disable_cache: bool,
+}
+
+/// 复用的 DNS UDP socket（按上游地址+mark），避免每次查询 socket/bind/connect。
+type UdpSocketHandle = Arc<tokio::sync::Mutex<tokio::net::UdpSocket>>;
+
+static UDP_SOCKET_POOL: OnceLock<tokio::sync::Mutex<HashMap<(SocketAddr, u32), UdpSocketHandle>>> =
+    OnceLock::new();
+
+async fn udp_socket(address: SocketAddr, mark: u32) -> Result<UdpSocketHandle> {
+    let pool = UDP_SOCKET_POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
+    if let Some(socket) = pool.lock().await.get(&(address, mark)).cloned() {
+        return Ok(socket);
+    }
+    let socket = Arc::new(tokio::sync::Mutex::new(net::dial_udp(address, mark).await?));
+    pool.lock().await.insert((address, mark), socket.clone());
+    Ok(socket)
 }
 
 pub struct DnsService {
@@ -765,9 +781,11 @@ impl DnsService {
         domain: &str,
     ) -> Result<Vec<u8>> {
         log::debug(&format!("dns: query {domain} via udp://{address}"));
-        let socket = net::dial_udp(address, mark).await?;
+        let socket = udp_socket(address, mark).await?;
+        let socket = socket.lock().await;
         socket.send(payload).await?;
-        let mut buffer = vec![0u8; MAX_DNS_MESSAGE];
+        // 普通 DNS 响应远小于 64KiB；小缓冲降低每次查询的 memset 开销。
+        let mut buffer = vec![0u8; 4096];
         let started = Instant::now();
         loop {
             let remaining = DNS_TIMEOUT.saturating_sub(started.elapsed());
@@ -967,9 +985,40 @@ impl DnsService {
             rewrite_ttl: None,
             disable_cache: false,
         };
-        let (mut response, _ttl, addresses) = self
+        // 缓存键与 handle_query 保持一致（independent 时带 transport tag）。
+        let cache_key = CacheKey {
+            domain: domain.to_string(),
+            qtype: TYPE_A,
+            qclass: wire::CLASS_IN,
+            transport: if self.cache_independent() {
+                Some(transport.tag().to_string())
+            } else {
+                None
+            },
+        };
+        if let Some(response) = self
+            .cache
+            .lock()
+            .ok()
+            .and_then(|mut cache| cache.get(&cache_key))
+        {
+            let cached: Vec<IpAddr> = wire::extract_addresses(&response)
+                .into_iter()
+                .map(|(address, _)| address)
+                .filter(|address| address.is_ipv4())
+                .collect();
+            if !cached.is_empty() {
+                return Ok(cached);
+            }
+        }
+        let (mut response, ttl, addresses) = self
             .exchange(transport, &query, &query_payload, &options, domain)
             .await?;
+        if ttl > 0 {
+            if let Ok(mut cache) = self.cache.lock() {
+                cache.put(cache_key, response.clone(), ttl);
+            }
+        }
         wire::set_id(&mut response, id);
         let mut result: Vec<IpAddr> = addresses
             .into_iter()

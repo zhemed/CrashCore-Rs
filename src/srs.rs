@@ -69,11 +69,16 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_exact(&mut self, length: usize) -> Result<&'a [u8]> {
-        if self.position + length > self.data.len() {
+        // length 来自不可信数据的 uvarint，必须用 checked 运算防止 release 下回绕后切片 panic。
+        let end = self
+            .position
+            .checked_add(length)
+            .context("rule-set length overflow")?;
+        if end > self.data.len() {
             bail!("unexpected end of rule-set data");
         }
-        let slice = &self.data[self.position..self.position + length];
-        self.position += length;
+        let slice = &self.data[self.position..end];
+        self.position = end;
         Ok(slice)
     }
 
@@ -113,7 +118,13 @@ impl<'a> Cursor<'a> {
 
     fn skip_list(&mut self, element_size: usize) -> Result<()> {
         let count = self.read_uvarint()? as usize;
-        self.read_exact(count * element_size)?;
+        if count > 1 << 24 {
+            bail!("rule-set list has too many entries");
+        }
+        let length = count
+            .checked_mul(element_size)
+            .context("rule-set list length overflow")?;
+        self.read_exact(length)?;
         Ok(())
     }
 }
@@ -398,11 +409,16 @@ impl SrsRuleSet {
         if version > MAX_SUPPORTED_VERSION {
             bail!("unsupported rule-set version {version}");
         }
-        let mut decoder = ZlibDecoder::new(&data[4..]);
+        const MAX_DECOMPRESSED_SIZE: u64 = 256 * 1024 * 1024;
+        let decoder = ZlibDecoder::new(&data[4..]);
         let mut raw = Vec::new();
         decoder
+            .take(MAX_DECOMPRESSED_SIZE + 1)
             .read_to_end(&mut raw)
             .context("decompress rule-set")?;
+        if raw.len() as u64 > MAX_DECOMPRESSED_SIZE {
+            bail!("decompressed rule-set is too large");
+        }
         let mut cursor = Cursor::new(&raw);
         let rule_count = cursor.read_uvarint()? as usize;
         if rule_count > 1 << 20 {
@@ -654,5 +670,26 @@ mod tests {
     fn rejects_bad_files() {
         assert!(SrsRuleSet::load_bytes(b"not-srs").is_err());
         assert!(SrsRuleSet::load_bytes(b"SRS\x09").is_err());
+    }
+}
+
+#[cfg(test)]
+mod overflow_tests {
+    use super::Cursor;
+
+    #[test]
+    fn read_exact_rejects_overflow() {
+        let data = [0u8; 4];
+        let mut cursor = Cursor::new(&data);
+        assert!(cursor.read_exact(usize::MAX).is_err());
+        assert!(cursor.read_exact(8).is_err());
+    }
+
+    #[test]
+    fn skip_list_rejects_overflow() {
+        // count = 2^62 的 uvarint 编码，element_size=2 时相乘会溢出。
+        let data = [0x80u8, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x40];
+        let mut cursor = Cursor::new(&data);
+        assert!(cursor.skip_list(2).is_err());
     }
 }

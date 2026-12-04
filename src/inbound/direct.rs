@@ -71,7 +71,7 @@ async fn serve_tcp(router: Arc<Router>, tag: String, listener: tokio::net::TcpLi
                     sniffed_domain: None,
                     sniffed_protocol: None,
                 };
-                log::info(&format!(
+                log::debug(&format!(
                     "inbound connection from {peer} to {destination} using inbound[{tag}] (direct)"
                 ));
                 match router.decide(&meta) {
@@ -97,15 +97,14 @@ async fn serve_tcp(router: Arc<Router>, tag: String, listener: tokio::net::TcpLi
                 }
             }
             Err(err) => {
-                failures += 1;
-                log::error(&format!("direct inbound[{tag}]: tcp accept failed: {err}"));
-                if failures > 32 {
-                    log::error(&format!(
-                        "direct inbound[{tag}]: too many accept failures, listener stopped"
+                failures = failures.saturating_add(1);
+                if failures <= 3 || failures % 100 == 0 {
+                    log::warn(&format!(
+                        "direct inbound[{tag}]: tcp accept failed ({failures}): {err}"
                     ));
-                    return;
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let delay = 20u64.saturating_mul(1u64 << failures.min(6)).min(1000);
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             }
         }
     }

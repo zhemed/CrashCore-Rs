@@ -62,13 +62,14 @@ async fn serve_tcp(
                 });
             }
             Err(err) => {
-                failures += 1;
-                log::error(&format!("mixed inbound tcp accept failed: {err}"));
-                if failures > 32 {
-                    log::error("mixed inbound: too many accept failures, listener stopped");
-                    return;
+                failures = failures.saturating_add(1);
+                if failures <= 3 || failures % 100 == 0 {
+                    log::warn(&format!(
+                        "mixed inbound: tcp accept failed ({failures}): {err}"
+                    ));
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                let delay = 20u64.saturating_mul(1u64 << failures.min(6)).min(1000);
+                tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
             }
         }
     }

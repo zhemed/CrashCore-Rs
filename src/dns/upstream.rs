@@ -5,14 +5,16 @@
 //! - TLS：TCP + rustls（SNI、可选 insecure），同样长度前缀分帧；
 //! - HTTPS：TLS + HTTP/2 POST，`content-type: application/dns-message`。
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::OnceLock;
 
 use anyhow::{bail, Context, Result};
 use quinn::rustls;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::TlsConnector;
 
+use crate::log;
 use crate::net;
 use crate::tls_client;
 
@@ -71,8 +73,8 @@ async fn tls_connect(
     alpn: &[String],
     mark: u32,
 ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>> {
-    let config = tls_client::build_client_config(server_name, insecure, alpn)?;
-    let connector = TlsConnector::from(Arc::new(config));
+    let config = tls_client::build_client_config_cached(server_name, insecure, alpn)?;
+    let connector = TlsConnector::from(config);
     let stream = net::dial_tcp(address, mark)
         .await
         .with_context(|| format!("connect dns tls {address}"))?;
@@ -96,25 +98,41 @@ pub async fn exchange_tls(
     duplex_tcp_exchange(stream, query).await
 }
 
-/// DNS over HTTPS 查询（HTTP/2 POST）。
-pub async fn exchange_https(
+/// DoH 的 HTTP/2 连接池：按 (address, server_name, insecure, path, mark) 复用连接。
+///
+/// 之前每个 DNS 查询都要重新 TCP+TLS+HTTP/2 握手；复用后新域名解析少 1~2 个 RTT，
+/// 也避免重复做证书链校验。
+type H2Sender = h2::client::SendRequest<bytes::Bytes>;
+
+static H2_POOL: OnceLock<tokio::sync::Mutex<HashMap<String, H2Sender>>> = OnceLock::new();
+
+fn h2_pool() -> &'static tokio::sync::Mutex<HashMap<String, H2Sender>> {
+    H2_POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
+}
+
+async fn new_h2_sender(
     address: SocketAddr,
     server_name: &str,
     insecure: bool,
-    path: &str,
-    query: &[u8],
     mark: u32,
-) -> Result<Vec<u8>> {
+) -> Result<H2Sender> {
     let alpn = vec!["h2".to_string(), "http/1.1".to_string()];
     let stream = tls_connect(address, server_name, insecure, &alpn, mark).await?;
-
-    let (mut send_request, connection) = h2::client::handshake(stream)
+    let (send_request, connection) = h2::client::handshake(stream)
         .await
         .context("dns doh http/2 handshake")?;
     tokio::spawn(async move {
         let _ = connection.await;
     });
+    Ok(send_request)
+}
 
+async fn exchange_https_on(
+    sender: H2Sender,
+    server_name: &str,
+    path: &str,
+    query: &[u8],
+) -> Result<Vec<u8>> {
     let authority = server_name.to_string();
     let path = if path.is_empty() { "/dns-query" } else { path };
     let uri = format!("https://{authority}{path}");
@@ -125,7 +143,8 @@ pub async fn exchange_https(
         .header("accept", "application/dns-message")
         .body(())
         .with_context(|| format!("build doh request {uri}"))?;
-    let (response, mut body_sender) = send_request
+    let mut sender = sender;
+    let (response, mut body_sender) = sender
         .send_request(request, false)
         .context("send doh request headers")?;
     body_sender
@@ -148,6 +167,45 @@ pub async fn exchange_https(
         bail!("doh server returned empty response");
     }
     Ok(payload)
+}
+
+/// DNS over HTTPS 查询（HTTP/2 POST，连接复用 + 失败重连一次）。
+pub async fn exchange_https(
+    address: SocketAddr,
+    server_name: &str,
+    insecure: bool,
+    path: &str,
+    query: &[u8],
+    mark: u32,
+) -> Result<Vec<u8>> {
+    let key = format!("{address}|{server_name}|{insecure}|{path}|{mark}");
+    let mut last_error = None;
+    for attempt in 0..2 {
+        let sender = {
+            let pool = h2_pool().lock().await;
+            pool.get(&key).cloned()
+        };
+        let sender = match sender {
+            Some(sender) => sender,
+            None => {
+                let sender = new_h2_sender(address, server_name, insecure, mark).await?;
+                h2_pool().lock().await.insert(key.clone(), sender.clone());
+                sender
+            }
+        };
+        match exchange_https_on(sender, server_name, path, query).await {
+            Ok(payload) => return Ok(payload),
+            Err(err) if attempt == 0 => {
+                log::debug(&format!(
+                    "dns: doh connection failed ({err:#}), reconnecting"
+                ));
+                h2_pool().lock().await.remove(&key);
+                last_error = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("doh request failed")))
 }
 
 #[cfg(test)]

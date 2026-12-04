@@ -193,8 +193,18 @@ impl CompiledRule {
             inbound: rule.inbound.0.clone(),
             network: rule.network.0.clone(),
             domain: rule.domain.0.clone(),
-            domain_suffix: rule.domain_suffix.0.clone(),
-            domain_keyword: rule.domain_keyword.0.clone(),
+            domain_suffix: rule
+                .domain_suffix
+                .0
+                .iter()
+                .map(|item| item.to_ascii_lowercase())
+                .collect(),
+            domain_keyword: rule
+                .domain_keyword
+                .0
+                .iter()
+                .map(|item| item.to_ascii_lowercase())
+                .collect(),
             domain_regex,
             ip_cidr,
             port: rule.port.clone(),
@@ -247,7 +257,7 @@ impl CompiledRule {
                 && !self
                     .domain_keyword
                     .iter()
-                    .any(|item| domain.contains(&item.to_ascii_lowercase()))
+                    .any(|item| domain.contains(item.as_str()))
             {
                 return false;
             }

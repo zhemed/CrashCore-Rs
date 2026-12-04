@@ -125,9 +125,8 @@ fn install_signal_handlers() {
 }
 
 fn install_panic_hook() {
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let mut message = format!("\n=== panic at {} ===\n{}\n", crate::log::timestamp(), info);
+    std::panic::set_hook(Box::new(|info| {
+        let message = format!("\n=== panic at {} ===\n{}\n", crate::log::timestamp(), info);
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -136,9 +135,9 @@ fn install_panic_hook() {
             let _ = file.write_all(message.as_bytes());
             let _ = file.flush();
         }
-        // 保留默认行为（输出到 stderr，被管理器的日志重定向捕获）。
-        default_hook(info);
-        message.clear();
+        // 不调用标准 panic hook（其内部 eprintln! 在 stderr 写失败时会二次 panic）；
+        // 直接做不 panic 的 stderr 写入，管理器仍能捕获。
+        crate::log::write_raw(&message);
     }));
 }
 

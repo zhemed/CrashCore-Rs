@@ -90,22 +90,23 @@ async fn serve_tcp(router: Arc<Router>, tag: String, listener: tokio::net::TcpLi
                     sniffed_protocol: None,
                 };
                 router.translate_destination(&mut meta);
-                log::info(&format!(
+                log::debug(&format!(
                     "inbound connection from {peer} to {} using inbound[{tag}] (tproxy)",
                     meta.destination
                 ));
                 tokio::spawn(handler::handle_tcp(router.clone(), meta, stream));
             }
             Err(err) => {
-                failures += 1;
-                log::error(&format!("tproxy inbound[{tag}]: tcp accept failed: {err}"));
-                if failures > 32 {
-                    log::error(&format!(
-                        "tproxy inbound[{tag}]: too many accept failures, listener stopped"
+                // accept 失败（EMFILE/瞬时错误）绝不退出监听：指数退避后继续，
+                // 否则内核会"活着但网络全断"，管理器也察觉不到。
+                failures = failures.saturating_add(1);
+                if failures <= 3 || failures % 100 == 0 {
+                    log::warn(&format!(
+                        "tproxy inbound[{tag}]: tcp accept failed ({failures}): {err}"
                     ));
-                    return;
                 }
-                tokio::time::sleep(Duration::from_millis(20)).await;
+                let delay = 20u64.saturating_mul(1u64 << failures.min(6)).min(1000);
+                tokio::time::sleep(Duration::from_millis(delay)).await;
             }
         }
     }
@@ -118,7 +119,8 @@ async fn serve_udp(router: Arc<Router>, tag: String, socket: OrigDstSocket, udp_
         let (n, source, original) = match socket.recv_from(&mut buffer).await {
             Ok(packet) => packet,
             Err(err) => {
-                log::error(&format!("tproxy inbound[{tag}]: udp receive failed: {err}"));
+                log::warn(&format!("tproxy inbound[{tag}]: udp receive failed: {err}"));
+                tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
             }
         };
