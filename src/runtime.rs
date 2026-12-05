@@ -76,12 +76,28 @@ async fn wait_for_shutdown_signal() {
 
 /// 周期健康日志：RSS / 线程 / fd 趋势，崩溃后可回溯资源变化。
 fn spawn_health_logger() {
-    tokio::spawn(async {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(600));
+    // 60s 一次：除了观察 RSS，也顺带做 OOM 兜底（默认超过 200MB 主动退出让守护重启）。
+    let max_rss_mb = std::env::var("CRASHCORE_MAX_RSS_MB")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(200);
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
         interval.tick().await;
         loop {
             interval.tick().await;
-            log::info(&format!("health: {}", crate::crash::health_snapshot()));
+            let snapshot = crate::crash::health_snapshot();
+            log::info(&format!("health: {snapshot}"));
+            if max_rss_mb > 0 {
+                if let Some(rss_kb) = crate::crash::current_rss_kb() {
+                    if rss_kb > max_rss_mb.saturating_mul(1024) {
+                        log::error(&format!(
+                            "memory watchdog: rss={rss_kb}kB > {max_rss_mb}MB, exiting for supervisor restart"
+                        ));
+                        std::process::exit(1);
+                    }
+                }
+            }
         }
     });
 }

@@ -160,6 +160,20 @@ pub fn init() {
 }
 
 /// 健康状态：RSS / 线程数 / fd 数，用于观察崩溃前的资源趋势。
+/// 读取当前进程 VmRSS（kB），供内存兜底使用。
+pub fn current_rss_kb() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            return rest
+                .split_whitespace()
+                .next()
+                .and_then(|value| value.parse().ok());
+        }
+    }
+    None
+}
+
 pub fn health_snapshot() -> String {
     let mut rss = String::from("?");
     let mut hwm = String::from("?");

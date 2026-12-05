@@ -172,7 +172,7 @@ pub async fn dial_tcp(addr: SocketAddr, mark: u32) -> Result<tokio::net::TcpStre
 }
 
 /// 双向转发的缓冲大小（tokio 默认 8KiB，大流量下 syscall/唤醒偏多）。
-const RELAY_BUF_SIZE: usize = 32 * 1024;
+const RELAY_BUF_SIZE: usize = 16 * 1024;
 
 /// 双向转发：用更大缓冲降低大流量下的系统调用与调度开销。
 pub async fn relay<A, B>(a: &mut A, b: &mut B) -> std::io::Result<(u64, u64)>

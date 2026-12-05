@@ -5,7 +5,8 @@
 //! 会话一条流：出站 socket 收包后，用绑定到原始目的地址的透明 socket 写回客户端。
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -31,6 +32,65 @@ const UDP_BUFFER_SIZE: usize = 4096;
 const MAX_SNIFF_PACKETS: usize = 8;
 /// UDP 流表上限，防止异常流量/扫描耗尽 fd 与内存。
 const MAX_UDP_FLOWS: usize = 4096;
+/// TCP 连接上限：防止下载器（如 Steam）开几百条连接把内存打爆。
+const MAX_TCP_CONNECTIONS: usize = 256;
+const MAX_TCP_CONNECTIONS_PER_CLIENT: usize = 96;
+
+struct ConnectionLimiter {
+    total: AtomicUsize,
+    per_client: Mutex<HashMap<IpAddr, usize>>,
+    rejected: AtomicU64,
+}
+
+impl ConnectionLimiter {
+    fn new() -> Self {
+        Self {
+            total: AtomicUsize::new(0),
+            per_client: Mutex::new(HashMap::new()),
+            rejected: AtomicU64::new(0),
+        }
+    }
+
+    /// 尝试占用一个连接名额；超限返回 false（调用方直接丢弃该连接）。
+    fn try_acquire(&self, client: IpAddr) -> bool {
+        if self.total.load(Ordering::Relaxed) >= MAX_TCP_CONNECTIONS {
+            self.note_rejected();
+            return false;
+        }
+        let mut per_client = self.per_client.lock().expect("tcp limiter poisoned");
+        let current = per_client.get(&client).copied().unwrap_or(0);
+        if current >= MAX_TCP_CONNECTIONS_PER_CLIENT {
+            drop(per_client);
+            self.note_rejected();
+            return false;
+        }
+        per_client.insert(client, current + 1);
+        drop(per_client);
+        self.total.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn release(&self, client: IpAddr) {
+        self.total.fetch_sub(1, Ordering::Relaxed);
+        let mut per_client = self.per_client.lock().expect("tcp limiter poisoned");
+        if let Some(current) = per_client.get_mut(&client) {
+            if *current <= 1 {
+                per_client.remove(&client);
+            } else {
+                *current -= 1;
+            }
+        }
+    }
+
+    fn note_rejected(&self) {
+        let count = self.rejected.fetch_add(1, Ordering::Relaxed) + 1;
+        if count <= 3 || count % 1000 == 0 {
+            log::debug(&format!(
+                "tproxy inbound: tcp connection limit reached (rejected={count})"
+            ));
+        }
+    }
+}
 /// 透明写回 socket 缓存上限：DNS 查询/重复流复用同一 (原始目的, 客户端) 的 socket。
 const WRITEBACK_CACHE_MAX: usize = 512;
 
@@ -100,6 +160,7 @@ pub fn start(
 }
 
 async fn serve_tcp(router: Arc<Router>, tag: String, listener: tokio::net::TcpListener) {
+    let limiter = Arc::new(ConnectionLimiter::new());
     let mut failures: u32 = 0;
     loop {
         match listener.accept().await {
@@ -120,11 +181,20 @@ async fn serve_tcp(router: Arc<Router>, tag: String, listener: tokio::net::TcpLi
                     sniffed_protocol: None,
                 };
                 router.translate_destination(&mut meta);
+                let client_ip = peer.ip();
+                if !limiter.try_acquire(client_ip) {
+                    continue;
+                }
                 log::debug(&format!(
                     "inbound connection from {peer} to {} using inbound[{tag}] (tproxy)",
                     meta.destination
                 ));
-                tokio::spawn(handler::handle_tcp(router.clone(), meta, stream));
+                let limiter = limiter.clone();
+                let handler_router = router.clone();
+                tokio::spawn(async move {
+                    handler::handle_tcp(handler_router, meta, stream).await;
+                    limiter.release(client_ip);
+                });
             }
             Err(err) => {
                 // accept 失败（EMFILE/瞬时错误）绝不退出监听：指数退避后继续，
