@@ -6,6 +6,7 @@
 //! - DNS：udp 上游 + fakeip + hosts + 域名规则 + 本地 .srs
 //! - 路由：hijack-dns + sniff + final
 
+pub mod allocator;
 pub mod cidr;
 pub mod cli;
 pub mod config;
@@ -25,5 +26,9 @@ pub mod srs;
 pub mod tls_client;
 pub mod validate;
 
+/// 全局分配器：≥128KiB 走 mmap/munmap，其余交给 musl（详见 allocator 模块）。
+#[global_allocator]
+static GLOBAL_ALLOCATOR: allocator::LargeMmapAlloc = allocator::LargeMmapAlloc;
+
 /// 内核自身版本（唯一对外版本号；管理器 probe_version 读取 `rust kernel <ver>` 行）。
-pub const KERNEL_VERSION: &str = "0.12.8";
+pub const KERNEL_VERSION: &str = "0.13.0";

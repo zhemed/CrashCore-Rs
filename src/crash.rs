@@ -178,7 +178,10 @@ pub fn health_snapshot() -> String {
     let fds = std::fs::read_dir("/proc/self/fd")
         .map(|entries| entries.filter(|entry| entry.is_ok()).count())
         .unwrap_or(0);
-    format!("rss={rss} hwm={hwm} threads={threads} fds={fds}")
+    let (large_allocs, large_frees, large_live_bytes) = crate::allocator::stats();
+    format!(
+        "rss={rss} hwm={hwm} threads={threads} fds={fds} mmap_alloc={large_allocs} mmap_free={large_frees} mmap_live={large_live_bytes}"
+    )
 }
 
 #[cfg(test)]
@@ -190,6 +193,7 @@ mod tests {
         let snapshot = health_snapshot();
         assert!(snapshot.contains("rss="), "{snapshot}");
         assert!(snapshot.contains("hwm="), "{snapshot}");
+        assert!(snapshot.contains("mmap_alloc="), "{snapshot}");
         assert!(snapshot.contains("threads="), "{snapshot}");
         assert!(snapshot.contains("fds="), "{snapshot}");
     }
