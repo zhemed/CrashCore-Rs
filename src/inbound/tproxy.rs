@@ -27,6 +27,8 @@ const UDP_CHANNEL_SIZE: usize = 128;
 const UDP_BUFFER_SIZE: usize = 65535;
 /// QUIC 嗅探最多缓存多少个数据报（ClientHello 跨包时的上限）。
 const MAX_SNIFF_PACKETS: usize = 8;
+/// UDP 流表上限，防止异常流量/扫描耗尽 fd 与内存。
+const MAX_UDP_FLOWS: usize = 4096;
 /// 透明写回 socket 缓存上限：DNS 查询/重复流复用同一 (原始目的, 客户端) 的 socket。
 const WRITEBACK_CACHE_MAX: usize = 512;
 
@@ -153,6 +155,8 @@ async fn serve_udp(router: Arc<Router>, tag: String, socket: OrigDstSocket, udp_
             }
         };
         buffer.truncate(n);
+        // 缓冲按 MTU 大小（64KiB）分配，入队前按实际长度收缩，避免队列里每包占 64KiB。
+        buffer.shrink_to_fit();
         let payload = buffer;
         let key: FlowKey = (source, original);
 
@@ -187,6 +191,15 @@ async fn serve_udp(router: Arc<Router>, tag: String, socket: OrigDstSocket, udp_
             .packet_sniff_plan(&meta)
             .map(|(timeout, _sniffers)| timeout);
 
+        {
+            let flows = flows.lock().expect("udp flow table poisoned");
+            if flows.len() >= MAX_UDP_FLOWS {
+                log::debug(&format!(
+                    "tproxy inbound[{tag}]: too many udp flows (>= {MAX_UDP_FLOWS}), dropping {source} -> {original}"
+                ));
+                continue;
+            }
+        }
         let (sender, receiver) = mpsc::channel(UDP_CHANNEL_SIZE);
         {
             let mut flows = flows.lock().expect("udp flow table poisoned");

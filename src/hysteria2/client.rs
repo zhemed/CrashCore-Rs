@@ -140,7 +140,7 @@ pub struct Hysteria2Connection {
     _keepalive: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
     _driver: tokio::task::JoinHandle<()>,
     /// UDP 会话表：sessionID → 数据上报通道。
-    udp_sessions: Arc<Mutex<HashMap<u32, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>>,
+    udp_sessions: Arc<Mutex<HashMap<u32, tokio::sync::mpsc::Sender<Vec<u8>>>>>,
     next_session_id: Arc<AtomicU32>,
     udp_datagram_size: Option<usize>,
     _datagram_task: Option<tokio::task::JoinHandle<()>>,
@@ -679,7 +679,8 @@ impl Hysteria2Client {
             bail!("hysteria2: UDP is disabled by server");
         };
         let session_id = connection.next_session_id.fetch_add(1, Ordering::Relaxed);
-        let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        // 有界队列：服务端→客户端的 UDP 如果客户端消费慢，不能无限堆内存，满则丢包。
+        let (sender, mut receiver) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
         connection
             .udp_sessions
             .lock()
@@ -713,9 +714,10 @@ impl Hysteria2Client {
 /// 接收 QUIC datagram 并按 session 分发（分片先重组）。
 async fn datagram_loop(
     connection: quinn::Connection,
-    sessions: Arc<Mutex<HashMap<u32, tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>>,
+    sessions: Arc<Mutex<HashMap<u32, tokio::sync::mpsc::Sender<Vec<u8>>>>>,
     defragger: Arc<Mutex<UdpDefragger>>,
 ) {
+    let mut dropped: u64 = 0;
     loop {
         let data = match connection.read_datagram().await {
             Ok(data) => data,
@@ -740,7 +742,14 @@ async fn datagram_loop(
             .get(&message.session_id)
             .cloned();
         if let Some(sender) = sender {
-            let _ = sender.send(message.data);
+            if let Err(err) = sender.try_send(message.data) {
+                dropped = dropped.wrapping_add(1);
+                if dropped <= 3 || dropped % 1000 == 0 {
+                    log::debug(&format!(
+                        "hysteria2: udp session receive queue full ({dropped} dropped): {err}"
+                    ));
+                }
+            }
         }
     }
 }
