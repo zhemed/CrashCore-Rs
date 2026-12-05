@@ -27,12 +27,6 @@ const UDP_CHANNEL_SIZE: usize = 128;
 const UDP_BUFFER_SIZE: usize = 65535;
 /// QUIC 嗅探最多缓存多少个数据报（ClientHello 跨包时的上限）。
 const MAX_SNIFF_PACKETS: usize = 8;
-/// UDP 接收缓冲池上限：稳态下避免每个数据报一次 malloc+copy。
-const UDP_BUFFER_POOL_MAX: usize = 256;
-
-/// UDP 负载：复用的大缓冲 + 实际长度（缓冲保持 64KiB 容量，避免每包清零）。
-type UdpPayload = (Vec<u8>, usize);
-
 /// 透明写回 socket 缓存上限：DNS 查询/重复流复用同一 (原始目的, 客户端) 的 socket。
 const WRITEBACK_CACHE_MAX: usize = 512;
 
@@ -63,7 +57,7 @@ fn cached_writeback(
 type FlowKey = (SocketAddr, SocketAddr);
 
 struct FlowHandle {
-    sender: mpsc::Sender<UdpPayload>,
+    sender: mpsc::Sender<Vec<u8>>,
 }
 
 /// 启动 tproxy 入站，返回后台任务句柄。
@@ -146,31 +140,20 @@ async fn serve_tcp(router: Arc<Router>, tag: String, listener: tokio::net::TcpLi
 
 async fn serve_udp(router: Arc<Router>, tag: String, socket: OrigDstSocket, udp_timeout: Duration) {
     let flows: Arc<Mutex<HashMap<FlowKey, FlowHandle>>> = Arc::new(Mutex::new(HashMap::new()));
-    // 发送任务用完 payload 后把 Vec 还回池子；收包循环直接复用，避免每包一次分配+拷贝。
-    let (return_tx, mut return_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     let writebacks: WritebackCache = Arc::new(Mutex::new(HashMap::new()));
-    let mut buffer_pool: Vec<Vec<u8>> = Vec::new();
     loop {
-        while let Ok(buffer) = return_rx.try_recv() {
-            if buffer_pool.len() < UDP_BUFFER_POOL_MAX {
-                buffer_pool.push(buffer);
-            }
-        }
-        let mut buffer = buffer_pool
-            .pop()
-            .unwrap_or_else(|| vec![0u8; UDP_BUFFER_SIZE]);
+        // 去掉缓冲池：每个数据报独立分配/释放，流量过后内存由 musl 归还。
+        let mut buffer = vec![0u8; UDP_BUFFER_SIZE];
         let (n, source, original) = match socket.recv_from(&mut buffer).await {
             Ok(packet) => packet,
             Err(err) => {
-                if buffer_pool.len() < UDP_BUFFER_POOL_MAX {
-                    buffer_pool.push(buffer);
-                }
                 log::warn(&format!("tproxy inbound[{tag}]: udp receive failed: {err}"));
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
             }
         };
-        let payload: UdpPayload = (buffer, n);
+        buffer.truncate(n);
+        let payload = buffer;
         let key: FlowKey = (source, original);
 
         // 已有流：投递数据。
@@ -226,7 +209,6 @@ async fn serve_udp(router: Arc<Router>, tag: String, socket: OrigDstSocket, udp_
             receiver,
             flows.clone(),
             udp_timeout,
-            return_tx.clone(),
             writebacks.clone(),
         ));
     }
@@ -241,13 +223,12 @@ async fn run_udp_flow_entry(
     key: FlowKey,
     mut meta: ConnMeta,
     sniff_timeout: Option<Duration>,
-    mut receiver: mpsc::Receiver<UdpPayload>,
+    mut receiver: mpsc::Receiver<Vec<u8>>,
     flows: Arc<Mutex<HashMap<FlowKey, FlowHandle>>>,
     udp_timeout: Duration,
-    return_tx: mpsc::UnboundedSender<Vec<u8>>,
     writebacks: WritebackCache,
 ) {
-    let mut pending: Vec<UdpPayload> = Vec::new();
+    let mut pending: Vec<Vec<u8>> = Vec::new();
     if let Some(timeout) = sniff_timeout {
         sniff_udp_packets(&router, &mut meta, timeout, &mut receiver, &mut pending).await;
     } else {
@@ -271,7 +252,6 @@ async fn run_udp_flow_entry(
         receiver,
         flows,
         udp_timeout,
-        return_tx,
         writebacks,
     )
     .await;
@@ -282,8 +262,8 @@ async fn sniff_udp_packets(
     router: &Router,
     meta: &mut ConnMeta,
     timeout: Duration,
-    receiver: &mut mpsc::Receiver<UdpPayload>,
-    pending: &mut Vec<UdpPayload>,
+    receiver: &mut mpsc::Receiver<Vec<u8>>,
+    pending: &mut Vec<Vec<u8>>,
 ) {
     let timeout = if timeout.is_zero() {
         sniff::DEFAULT_TIMEOUT
@@ -303,8 +283,7 @@ async fn sniff_udp_packets(
         }
         // 喂还没消化的数据报。
         while fed < pending.len() {
-            let (buffer, length) = &pending[fed];
-            let outcome = sniffer.feed(&buffer[..*length]);
+            let outcome = sniffer.feed(&pending[fed]);
             fed += 1;
             if !matches!(outcome, QuicOutcome::NeedMore) {
                 apply_quic_sniff(router, meta, outcome);
@@ -372,25 +351,19 @@ async fn start_udp_flow(
     tag: String,
     key: FlowKey,
     meta: ConnMeta,
-    pending: Vec<UdpPayload>,
-    receiver: mpsc::Receiver<UdpPayload>,
+    pending: Vec<Vec<u8>>,
+    receiver: mpsc::Receiver<Vec<u8>>,
     flows: Arc<Mutex<HashMap<FlowKey, FlowHandle>>>,
     udp_timeout: Duration,
-    return_tx: mpsc::UnboundedSender<Vec<u8>>,
     writebacks: WritebackCache,
 ) {
     let (source, original) = key;
     match router.decide(&meta) {
         RouteDecision::HijackDns => {
-            let mut pending = pending.into_iter();
-            let (payload, length) = pending.next().unwrap_or_else(|| (Vec::new(), 0));
-            for (buffer, _) in pending {
-                let _ = return_tx.send(buffer);
-            }
+            let payload = pending.into_iter().next().unwrap_or_default();
             remove_flow(&flows, &key);
             let router = router.clone();
             let ctx = meta.dns_context();
-            let return_buffer = return_tx.clone();
             tokio::spawn(async move {
                 let writer = match cached_writeback(&writebacks, original, source) {
                     Ok(writer) => writer,
@@ -398,24 +371,19 @@ async fn start_udp_flow(
                         log::debug(&format!(
                             "tproxy udp: create writeback socket for {original} failed: {err}"
                         ));
-                        let _ = return_buffer.send(payload);
                         return;
                     }
                 };
-                let response = router.dns().handle_query(&payload[..length], &ctx).await;
+                let response = router.dns().handle_query(&payload, &ctx).await;
                 if !response.is_empty() {
                     let _ = writer.write_back(&response).await;
                 }
-                let _ = return_buffer.send(payload);
             });
         }
         RouteDecision::Reject => {
             log::debug(&format!(
                 "tproxy inbound[{tag}]: rejected udp flow {source} -> {original}"
             ));
-            for (buffer, _) in pending {
-                let _ = return_tx.send(buffer);
-            }
             remove_flow(&flows, &key);
         }
         RouteDecision::Route(outbound) => {
@@ -459,7 +427,6 @@ async fn start_udp_flow(
                 flows,
                 key,
                 udp_timeout,
-                return_tx,
             ));
         }
     }
@@ -468,17 +435,14 @@ async fn start_udp_flow(
 /// 每条 UDP 流的发送任务：先发嗅探期间缓存的数据报，之后无数据超过 `udp_timeout` 回收。
 async fn run_udp_flow(
     session: UdpSession,
-    initial: Vec<UdpPayload>,
-    mut receiver: mpsc::Receiver<UdpPayload>,
+    initial: Vec<Vec<u8>>,
+    mut receiver: mpsc::Receiver<Vec<u8>>,
     flows: Arc<Mutex<HashMap<FlowKey, FlowHandle>>>,
     key: FlowKey,
     udp_timeout: Duration,
-    return_tx: mpsc::UnboundedSender<Vec<u8>>,
 ) {
-    for (buffer, length) in initial {
-        let result = session.send(&buffer[..length]).await;
-        let _ = return_tx.send(buffer);
-        if let Err(err) = result {
+    for payload in initial {
+        if let Err(err) = session.send(&payload).await {
             log::debug(&format!(
                 "tproxy udp flow {} -> {} send failed: {err}",
                 key.0, key.1
@@ -494,12 +458,10 @@ async fn run_udp_flow(
         tokio::select! {
             _ = &mut deadline => break,
             message = receiver.recv() => {
-                let Some((buffer, length)) = message else {
+                let Some(payload) = message else {
                     break;
                 };
-                let result = session.send(&buffer[..length]).await;
-                let _ = return_tx.send(buffer);
-                if let Err(err) = result {
+                if let Err(err) = session.send(&payload).await {
                     log::debug(&format!(
                         "tproxy udp flow {} -> {} send failed: {err}",
                         key.0, key.1

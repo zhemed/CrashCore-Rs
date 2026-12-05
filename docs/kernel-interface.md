@@ -7,15 +7,15 @@
 > 只报告自身版本；管理器需 ShellCrash-Rs 2.2.0+。`1.13.18` 仅作为**配置格式参考版本**保留在
 > 文档/测试里，不再出现在任何版本输出中。
 
-- 内核仓库：<https://github.com/zhemed/CrashCore-Rs>（当前 tag `v0.12.5`）
+- 内核仓库：<https://github.com/zhemed/CrashCore-Rs>（当前 tag `v0.12.6`）
 - 管理器参考实现：<https://github.com/zhemed/ShellCrash-Rs>（当前 2.2.0，已完整适配本内核）
-- 内核版本：`0.12.5`；配置格式参考：sing-box `1.13.18` 子集（仅文档语义，不对外输出）
+- 内核版本：`0.12.6`；配置格式参考：sing-box `1.13.18` 子集（仅文档语义，不对外输出）
 
 ## 1. 版本号说明
 
 | 版本号 | 含义 | 出现位置 |
 |---|---|---|
-| `0.12.5` | **内核自身版本**（CrashCore-Rs），唯一对外版本号 | `CrashCore version` 首行 `CrashCore-Rs version 0.12.5`、第二行 `Environment: rust kernel 0.12.5 …`；`-h` 首行含 `Rust kernel`；SC 配置里的 `core_v` |
+| `0.12.6` | **内核自身版本**（CrashCore-Rs），唯一对外版本号 | `CrashCore version` 首行 `CrashCore-Rs version 0.12.6`、第二行 `Environment: rust kernel 0.12.6 …`；`-h` 首行含 `Rust kernel`；SC 配置里的 `core_v` |
 | `2.2.0` | **SC 管理器版本**，与内核版本无关 | SC 二进制 `crash -v`、`$CRASHDIR/version` |
 | `1.13.18` | 仅作为**配置格式参考**（字段/语义对齐的上游版本），**不输出、不比较** | 文档、测试样本、代码注释 |
 
@@ -85,7 +85,7 @@ CrashCore -h / --help
   - 每 10 分钟输出 `health: rss=… threads=… fds=…` 健康日志。
   - 建议 SC 启动内核时设置 `ulimit -c unlimited` 并传 `CRASHCORE_CRASH_LOG`，
     这样出问题能拿到 `/tmp/coredump/CrashCore` + 崩溃日志（core 需与内核版本匹配，
-    仓库 tag `v0.12.5` 提供对应二进制）。
+    仓库 tag `v0.12.6` 提供对应二进制）。
 
 ## 5. 版本号方案（已选方案 2 并实施）
 
@@ -98,15 +98,15 @@ CrashCore -h / --help
 
 ```
 $ CrashCore version
-CrashCore-Rs version 0.12.5
+CrashCore-Rs version 0.12.6
 
-Environment: rust kernel 0.12.5 aarch64-linux
+Environment: rust kernel 0.12.6 aarch64-linux
 Tags: with_hysteria2,with_tproxy,with_fakeip,with_srs,with_sniff
 CGO: disabled
 ```
 
 - `-h` 首行：`CrashCore-Rs (Rust kernel) — 兼容 sing-box 配置子集的内核`（保留 `Rust kernel` 标识）；
-- 启动日志：`CrashCore-Rs 0.12.5 starting, N inbound(s), M outbound(s)`；
+- 启动日志：`CrashCore-Rs 0.12.6 starting, N inbound(s), M outbound(s)`；
 - 旧 SC（≤2.1.2）读不到第三个字段 → `core_v` 为空、更新菜单显示"未知"，服务启停不受影响；
   且旧 SC 的 `-h` 校验要求 `sing-box` 字样，新内核下会拒装——因此**必须 SC 先升级到 2.2.0，
   再更新内核**（SC 2.2.0 同时兼容新旧内核）；
