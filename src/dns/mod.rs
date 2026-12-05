@@ -3,13 +3,14 @@
 pub mod fakeip;
 pub mod hosts;
 pub mod rules;
+pub mod udp_transport;
 pub mod upstream;
 pub mod wire;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -17,7 +18,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::config;
 use crate::log;
-use crate::net;
 use crate::ruleset::RuleSetStore;
 
 use self::fakeip::FakeIpStore;
@@ -244,40 +244,6 @@ struct QueryOptions {
 }
 
 /// 复用的 DNS UDP socket（按上游地址+mark），避免每次查询 socket/bind/connect。
-/// DNS UDP 超时标记：用于区分"超时"与普通 I/O 错误，超时后换新 socket 重试一次。
-#[derive(Debug)]
-struct DnsTimeout;
-
-impl std::fmt::Display for DnsTimeout {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "dns upstream timeout")
-    }
-}
-
-impl std::error::Error for DnsTimeout {}
-
-type UdpSocketHandle = Arc<tokio::sync::Mutex<tokio::net::UdpSocket>>;
-
-static UDP_SOCKET_POOL: OnceLock<tokio::sync::Mutex<HashMap<(SocketAddr, u32), UdpSocketHandle>>> =
-    OnceLock::new();
-
-async fn evict_udp_socket(address: SocketAddr, mark: u32) {
-    let Some(pool) = UDP_SOCKET_POOL.get() else {
-        return;
-    };
-    pool.lock().await.remove(&(address, mark));
-}
-
-async fn udp_socket(address: SocketAddr, mark: u32) -> Result<UdpSocketHandle> {
-    let pool = UDP_SOCKET_POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
-    if let Some(socket) = pool.lock().await.get(&(address, mark)).cloned() {
-        return Ok(socket);
-    }
-    let socket = Arc::new(tokio::sync::Mutex::new(net::dial_udp(address, mark).await?));
-    pool.lock().await.insert((address, mark), socket.clone());
-    Ok(socket)
-}
-
 pub struct DnsService {
     transports: HashMap<String, Transport>,
     rules: Vec<DnsRule>,
@@ -806,72 +772,18 @@ impl DnsService {
         domain: &str,
     ) -> Result<Vec<u8>> {
         log::debug(&format!("dns: query {domain} via udp://{address}"));
-        // 复用的 UDP socket 在路由变化（换网线/重拨/WAN 切换）后可能一直报
-        // ENETUNREACH；发送失败时淘汰池里的 socket 并用新 socket 重试一次，
-        // 否则 hysteria2 解析服务器域名会永久失败、代理整体不可用。
-        for attempt in 0..2u8 {
-            let socket_handle = udp_socket(address, mark).await?;
-            let socket = socket_handle.lock().await;
-            match socket.send(payload).await {
-                Ok(_) => {}
-                Err(err) => {
-                    drop(socket);
-                    evict_udp_socket(address, mark).await;
-                    if attempt == 0 {
-                        log::debug(&format!(
-                            "dns: udp socket {address} send failed ({err}), retrying with fresh socket"
-                        ));
-                        continue;
-                    }
-                    return Err(err).context("dns udp send");
-                }
-            }
-            // 普通 DNS 响应远小于 64KiB；小缓冲降低每次查询的 memset 开销。
-            let mut buffer = vec![0u8; 4096];
-            let started = Instant::now();
-            // 首次查询用完整超时；换新 socket 的重试只等 3s，避免上游真挂时等 2 倍超时。
-            let attempt_timeout = if attempt == 0 {
-                DNS_TIMEOUT
-            } else {
-                Duration::from_secs(3).min(DNS_TIMEOUT)
-            };
-            let result: Result<Vec<u8>> = async {
-                loop {
-                    let remaining = attempt_timeout.saturating_sub(started.elapsed());
-                    if remaining.is_zero() {
-                        return Err(anyhow::Error::new(DnsTimeout));
-                    }
-                    let n = match tokio::time::timeout(remaining, socket.recv(&mut buffer)).await {
-                        Ok(result) => result.context("dns udp recv")?,
-                        Err(_) => return Err(anyhow::Error::new(DnsTimeout)),
-                    };
-                    if n < 12 {
-                        continue;
-                    }
-                    if buffer[0..2] == payload[0..2] {
-                        buffer.truncate(n);
-                        return Ok(buffer);
-                    }
-                }
-            }
-            .await;
-            drop(socket);
-            match result {
-                Ok(response) => return Ok(response),
-                Err(err) => {
-                    // 接收失败/超时也淘汰；首次失败换新 socket 立即重试一次。
-                    evict_udp_socket(address, mark).await;
-                    if attempt == 0 {
-                        log::debug(&format!(
-                            "dns: udp socket {address} receive failed ({err}), retrying with fresh socket"
-                        ));
-                        continue;
-                    }
-                    return Err(err);
-                }
-            }
+        // 单 socket 多路复用 + ID 重写；内部会在发送/接收失败或超时后换新 socket 重试。
+        let response = udp_transport::exchange(address, mark, payload, DNS_TIMEOUT).await?;
+        // UDP 响应被截断（TC=1）时，对齐 sing-box 自动用 TCP 重查，避免把残缺应答交给客户端。
+        if udp_transport::is_truncated(&response) {
+            log::debug(&format!(
+                "dns: response for {domain} via udp://{address} truncated, retrying over tcp"
+            ));
+            return crate::dns::upstream::exchange_tcp(address, payload, mark)
+                .await
+                .context("dns tcp fallback after truncated udp response");
         }
-        Err(anyhow::anyhow!("dns udp exchange failed"))
+        Ok(response)
     }
 
     async fn exchange(
@@ -1276,12 +1188,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn udp_socket_pool_evicts_on_demand() {
-        let address: SocketAddr = "127.0.0.1:9".parse().unwrap();
-        let mark = 0u32;
-        let first = udp_socket(address, mark).await.unwrap();
-        evict_udp_socket(address, mark).await;
-        let second = udp_socket(address, mark).await.unwrap();
-        assert!(!Arc::ptr_eq(&first, &second), "evict 后必须创建新的 socket");
+    async fn truncated_udp_response_falls_back_to_tcp() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // UDP 与 TCP 监听在同一端口：UDP 先返回 TC=1，TCP 返回真实 A 记录。
+        let tcp_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp_listener.local_addr().unwrap().port();
+        let udp_socket = tokio::net::UdpSocket::bind(("127.0.0.1", port))
+            .await
+            .unwrap();
+
+        let udp_task = tokio::spawn(async move {
+            let mut buffer = [0u8; 512];
+            let (length, peer) = udp_socket.recv_from(&mut buffer).await.unwrap();
+            let id = [buffer[0], buffer[1]];
+            let mut response = vec![0u8; 12];
+            response[0..2].copy_from_slice(&id);
+            response[2] = 0x83; // QR=1, TC=1, RD=1
+            response[3] = 0x80; // RA=1
+            response[4..6].copy_from_slice(&[0, 1]); // qdcount=1，其余为 0
+            response.extend_from_slice(&buffer[12..length]);
+            udp_socket.send_to(&response, peer).await.unwrap();
+        });
+
+        let tcp_task = tokio::spawn(async move {
+            let (mut stream, _) = tcp_listener.accept().await.unwrap();
+            let mut length = [0u8; 2];
+            stream.read_exact(&mut length).await.unwrap();
+            let mut query = vec![0u8; u16::from_be_bytes(length) as usize];
+            stream.read_exact(&mut query).await.unwrap();
+            let mut response = vec![0u8; 12];
+            response[0..2].copy_from_slice(&query[0..2]);
+            response[2] = 0x81; // QR=1, RD=1
+            response[3] = 0x80; // RA=1
+            response[4..6].copy_from_slice(&[0, 1]); // qdcount=1
+            response[6..8].copy_from_slice(&[0, 1]); // ancount=1
+            response.extend_from_slice(&query[12..]);
+            response.extend_from_slice(&[
+                0xC0, 0x0C, // name pointer -> question
+                0x00, 0x01, // type A
+                0x00, 0x01, // class IN
+                0x00, 0x00, 0x00, 0x3C, // ttl 60
+                0x00, 0x04, // rdlen 4
+                1, 2, 3, 4,
+            ]);
+            let mut frame = Vec::with_capacity(2 + response.len());
+            frame.extend_from_slice(&(response.len() as u16).to_be_bytes());
+            frame.extend_from_slice(&response);
+            stream.write_all(&frame).await.unwrap();
+        });
+
+        let dns = make_service(
+            serde_json::json!({
+                "servers": [
+                    {"tag": "u", "type": "udp", "server": "127.0.0.1", "server_port": port}
+                ],
+                "rules": [],
+                "final": "u",
+                "strategy": "ipv4_only"
+            }),
+            serde_json::json!({}),
+        );
+        let payload = wire::build_query(21, "tc.example", TYPE_A);
+        let response = dns
+            .handle_query(&payload, &DnsQueryContext::default())
+            .await;
+        assert!(
+            !udp_transport::is_truncated(&response),
+            "不应把 TC=1 的 UDP 响应透传给客户端"
+        );
+        let addresses = wire::extract_addresses(&response);
+        assert_eq!(addresses.len(), 1);
+        assert_eq!(addresses[0].0, IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4)));
+        udp_task.await.unwrap();
+        tcp_task.await.unwrap();
     }
 }
