@@ -249,6 +249,13 @@ type UdpSocketHandle = Arc<tokio::sync::Mutex<tokio::net::UdpSocket>>;
 static UDP_SOCKET_POOL: OnceLock<tokio::sync::Mutex<HashMap<(SocketAddr, u32), UdpSocketHandle>>> =
     OnceLock::new();
 
+async fn evict_udp_socket(address: SocketAddr, mark: u32) {
+    let Some(pool) = UDP_SOCKET_POOL.get() else {
+        return;
+    };
+    pool.lock().await.remove(&(address, mark));
+}
+
 async fn udp_socket(address: SocketAddr, mark: u32) -> Result<UdpSocketHandle> {
     let pool = UDP_SOCKET_POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
     if let Some(socket) = pool.lock().await.get(&(address, mark)).cloned() {
@@ -787,28 +794,60 @@ impl DnsService {
         domain: &str,
     ) -> Result<Vec<u8>> {
         log::debug(&format!("dns: query {domain} via udp://{address}"));
-        let socket = udp_socket(address, mark).await?;
-        let socket = socket.lock().await;
-        socket.send(payload).await?;
-        // 普通 DNS 响应远小于 64KiB；小缓冲降低每次查询的 memset 开销。
-        let mut buffer = vec![0u8; 4096];
-        let started = Instant::now();
-        loop {
-            let remaining = DNS_TIMEOUT.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                bail!("dns upstream timeout");
+        // 复用的 UDP socket 在路由变化（换网线/重拨/WAN 切换）后可能一直报
+        // ENETUNREACH；发送失败时淘汰池里的 socket 并用新 socket 重试一次，
+        // 否则 hysteria2 解析服务器域名会永久失败、代理整体不可用。
+        for attempt in 0..2u8 {
+            let socket_handle = udp_socket(address, mark).await?;
+            let socket = socket_handle.lock().await;
+            match socket.send(payload).await {
+                Ok(_) => {}
+                Err(err) => {
+                    drop(socket);
+                    evict_udp_socket(address, mark).await;
+                    if attempt == 0 {
+                        log::debug(&format!(
+                            "dns: udp socket {address} send failed ({err}), retrying with fresh socket"
+                        ));
+                        continue;
+                    }
+                    return Err(err).context("dns udp send");
+                }
             }
-            let n = tokio::time::timeout(remaining, socket.recv(&mut buffer))
-                .await
-                .map_err(|_| anyhow::anyhow!("dns upstream timeout"))??;
-            if n < 12 {
-                continue;
+            // 普通 DNS 响应远小于 64KiB；小缓冲降低每次查询的 memset 开销。
+            let mut buffer = vec![0u8; 4096];
+            let started = Instant::now();
+            let result: Result<Vec<u8>> = async {
+                loop {
+                    let remaining = DNS_TIMEOUT.saturating_sub(started.elapsed());
+                    if remaining.is_zero() {
+                        bail!("dns upstream timeout");
+                    }
+                    let n = tokio::time::timeout(remaining, socket.recv(&mut buffer))
+                        .await
+                        .map_err(|_| anyhow::anyhow!("dns upstream timeout"))?
+                        .context("dns udp recv")?;
+                    if n < 12 {
+                        continue;
+                    }
+                    if buffer[0..2] == payload[0..2] {
+                        buffer.truncate(n);
+                        return Ok(buffer);
+                    }
+                }
             }
-            if buffer[0..2] == payload[0..2] {
-                buffer.truncate(n);
-                return Ok(buffer);
+            .await;
+            drop(socket);
+            match result {
+                Ok(response) => return Ok(response),
+                Err(err) => {
+                    // 接收失败也淘汰，避免坏 socket 一直留在池里。
+                    evict_udp_socket(address, mark).await;
+                    return Err(err);
+                }
             }
         }
+        Err(anyhow::anyhow!("dns udp exchange failed"))
     }
 
     async fn exchange(
@@ -1210,5 +1249,15 @@ mod tests {
         let addresses = wire::extract_addresses(&response);
         assert_eq!(addresses.len(), 1);
         assert!(addresses[0].0.to_string().starts_with("28."));
+    }
+
+    #[tokio::test]
+    async fn udp_socket_pool_evicts_on_demand() {
+        let address: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let mark = 0u32;
+        let first = udp_socket(address, mark).await.unwrap();
+        evict_udp_socket(address, mark).await;
+        let second = udp_socket(address, mark).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &second), "evict 后必须创建新的 socket");
     }
 }
