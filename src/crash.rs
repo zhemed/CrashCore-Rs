@@ -162,11 +162,14 @@ pub fn init() {
 /// 健康状态：RSS / 线程数 / fd 数，用于观察崩溃前的资源趋势。
 pub fn health_snapshot() -> String {
     let mut rss = String::from("?");
+    let mut hwm = String::from("?");
     let mut threads = String::from("?");
     if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
         for line in status.lines() {
             if let Some(rest) = line.strip_prefix("VmRSS:") {
                 rss = rest.trim().to_string();
+            } else if let Some(rest) = line.strip_prefix("VmHWM:") {
+                hwm = rest.trim().to_string();
             } else if let Some(rest) = line.strip_prefix("Threads:") {
                 threads = rest.trim().to_string();
             }
@@ -175,7 +178,7 @@ pub fn health_snapshot() -> String {
     let fds = std::fs::read_dir("/proc/self/fd")
         .map(|entries| entries.filter(|entry| entry.is_ok()).count())
         .unwrap_or(0);
-    format!("rss={rss} threads={threads} fds={fds}")
+    format!("rss={rss} hwm={hwm} threads={threads} fds={fds}")
 }
 
 #[cfg(test)]
@@ -186,6 +189,7 @@ mod tests {
     fn health_snapshot_contains_fields() {
         let snapshot = health_snapshot();
         assert!(snapshot.contains("rss="), "{snapshot}");
+        assert!(snapshot.contains("hwm="), "{snapshot}");
         assert!(snapshot.contains("threads="), "{snapshot}");
         assert!(snapshot.contains("fds="), "{snapshot}");
     }

@@ -34,8 +34,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 const TCP_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
-const STREAM_RECEIVE_WINDOW: u64 = 8 * 1024 * 1024;
-const CONNECTION_RECEIVE_WINDOW: u64 = 20 * 1024 * 1024;
+const STREAM_RECEIVE_WINDOW: u64 = 4 * 1024 * 1024;
+const CONNECTION_RECEIVE_WINDOW: u64 = 8 * 1024 * 1024;
 const MBPS_TO_BPS: u64 = 125_000;
 
 #[derive(Debug, Clone)]
@@ -327,7 +327,7 @@ impl Hysteria2Client {
             self.brutal.clone(),
         )));
         if !self.options.udp_disabled {
-            transport.datagram_receive_buffer_size(Some(1024 * 1024));
+            transport.datagram_receive_buffer_size(Some(512 * 1024));
         }
         client_config.transport_config(Arc::new(transport));
         Ok(client_config)

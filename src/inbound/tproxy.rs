@@ -24,7 +24,9 @@ use crate::sniff;
 /// sing-box 的默认 UDP 会话超时。
 const DEFAULT_UDP_TIMEOUT: Duration = Duration::from_secs(300);
 const UDP_CHANNEL_SIZE: usize = 128;
-const UDP_BUFFER_SIZE: usize = 65535;
+/// tproxy UDP 单包上限：与 hysteria2 协议 `MAX_UDP_SIZE=4096` 对齐，
+/// 避免每包分配 64KiB（UDP 高流量时会造成 allocator 高水位/内存尖峰）。
+const UDP_BUFFER_SIZE: usize = 4096;
 /// QUIC 嗅探最多缓存多少个数据报（ClientHello 跨包时的上限）。
 const MAX_SNIFF_PACKETS: usize = 8;
 /// UDP 流表上限，防止异常流量/扫描耗尽 fd 与内存。
@@ -155,8 +157,6 @@ async fn serve_udp(router: Arc<Router>, tag: String, socket: OrigDstSocket, udp_
             }
         };
         buffer.truncate(n);
-        // 缓冲按 MTU 大小（64KiB）分配，入队前按实际长度收缩，避免队列里每包占 64KiB。
-        buffer.shrink_to_fit();
         let payload = buffer;
         let key: FlowKey = (source, original);
 
