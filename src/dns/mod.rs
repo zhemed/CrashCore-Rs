@@ -244,6 +244,18 @@ struct QueryOptions {
 }
 
 /// 复用的 DNS UDP socket（按上游地址+mark），避免每次查询 socket/bind/connect。
+/// DNS UDP 超时标记：用于区分"超时"与普通 I/O 错误，超时后换新 socket 重试一次。
+#[derive(Debug)]
+struct DnsTimeout;
+
+impl std::fmt::Display for DnsTimeout {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "dns upstream timeout")
+    }
+}
+
+impl std::error::Error for DnsTimeout {}
+
 type UdpSocketHandle = Arc<tokio::sync::Mutex<tokio::net::UdpSocket>>;
 
 static UDP_SOCKET_POOL: OnceLock<tokio::sync::Mutex<HashMap<(SocketAddr, u32), UdpSocketHandle>>> =
@@ -817,16 +829,22 @@ impl DnsService {
             // 普通 DNS 响应远小于 64KiB；小缓冲降低每次查询的 memset 开销。
             let mut buffer = vec![0u8; 4096];
             let started = Instant::now();
+            // 首次查询用完整超时；换新 socket 的重试只等 3s，避免上游真挂时等 2 倍超时。
+            let attempt_timeout = if attempt == 0 {
+                DNS_TIMEOUT
+            } else {
+                Duration::from_secs(3).min(DNS_TIMEOUT)
+            };
             let result: Result<Vec<u8>> = async {
                 loop {
-                    let remaining = DNS_TIMEOUT.saturating_sub(started.elapsed());
+                    let remaining = attempt_timeout.saturating_sub(started.elapsed());
                     if remaining.is_zero() {
-                        bail!("dns upstream timeout");
+                        return Err(anyhow::Error::new(DnsTimeout));
                     }
-                    let n = tokio::time::timeout(remaining, socket.recv(&mut buffer))
-                        .await
-                        .map_err(|_| anyhow::anyhow!("dns upstream timeout"))?
-                        .context("dns udp recv")?;
+                    let n = match tokio::time::timeout(remaining, socket.recv(&mut buffer)).await {
+                        Ok(result) => result.context("dns udp recv")?,
+                        Err(_) => return Err(anyhow::Error::new(DnsTimeout)),
+                    };
                     if n < 12 {
                         continue;
                     }
@@ -841,8 +859,14 @@ impl DnsService {
             match result {
                 Ok(response) => return Ok(response),
                 Err(err) => {
-                    // 接收失败也淘汰，避免坏 socket 一直留在池里。
+                    // 接收失败/超时也淘汰；首次失败换新 socket 立即重试一次。
                     evict_udp_socket(address, mark).await;
+                    if attempt == 0 {
+                        log::debug(&format!(
+                            "dns: udp socket {address} receive failed ({err}), retrying with fresh socket"
+                        ));
+                        continue;
+                    }
                     return Err(err);
                 }
             }
