@@ -28,6 +28,8 @@ const UDP_CHANNEL_SIZE: usize = 128;
 /// tproxy UDP 单包上限：与 hysteria2 协议 `MAX_UDP_SIZE=4096` 对齐，
 /// 避免每包分配 64KiB（UDP 高流量时会造成 allocator 高水位/内存尖峰）。
 const UDP_BUFFER_SIZE: usize = 4096;
+/// UDP 接收缓冲池上限：1024 × 4KiB = 4MiB，复用 recv 缓冲、降低每包分配开销。
+const UDP_BUFFER_POOL_MAX: usize = 1024;
 /// QUIC 嗅探最多缓存多少个数据报（ClientHello 跨包时的上限）。
 const MAX_SNIFF_PACKETS: usize = 8;
 /// UDP 流表上限，防止异常流量/扫描耗尽 fd 与内存。
@@ -215,19 +217,28 @@ async fn serve_tcp(router: Arc<Router>, tag: String, listener: tokio::net::TcpLi
 async fn serve_udp(router: Arc<Router>, tag: String, socket: OrigDstSocket, udp_timeout: Duration) {
     let flows: Arc<Mutex<HashMap<FlowKey, FlowHandle>>> = Arc::new(Mutex::new(HashMap::new()));
     let writebacks: WritebackCache = Arc::new(Mutex::new(HashMap::new()));
+    // 4MiB 上限的接收缓冲池：只用 recv 缓冲，投递前精确拷贝成 payload，
+    // 缓冲立即归还，空闲时最多占 4MiB。
+    let mut buffer_pool: Vec<Vec<u8>> = Vec::with_capacity(UDP_BUFFER_POOL_MAX);
     loop {
-        // 去掉缓冲池：每个数据报独立分配/释放，流量过后内存由 musl 归还。
-        let mut buffer = vec![0u8; UDP_BUFFER_SIZE];
+        let mut buffer = buffer_pool
+            .pop()
+            .unwrap_or_else(|| vec![0u8; UDP_BUFFER_SIZE]);
         let (n, source, original) = match socket.recv_from(&mut buffer).await {
             Ok(packet) => packet,
             Err(err) => {
+                if buffer_pool.len() < UDP_BUFFER_POOL_MAX {
+                    buffer_pool.push(buffer);
+                }
                 log::warn(&format!("tproxy inbound[{tag}]: udp receive failed: {err}"));
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 continue;
             }
         };
-        buffer.truncate(n);
-        let payload = buffer;
+        let payload = buffer[..n].to_vec();
+        if buffer_pool.len() < UDP_BUFFER_POOL_MAX {
+            buffer_pool.push(buffer);
+        }
         let key: FlowKey = (source, original);
 
         // 已有流：投递数据。
