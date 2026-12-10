@@ -31,4 +31,4 @@ pub mod validate;
 static GLOBAL_ALLOCATOR: allocator::LargeMmapAlloc = allocator::LargeMmapAlloc;
 
 /// 内核自身版本（唯一对外版本号；管理器 probe_version 读取 `rust kernel <ver>` 行）。
-pub const KERNEL_VERSION: &str = "0.13.2";
+pub const KERNEL_VERSION: &str = "0.13.3";

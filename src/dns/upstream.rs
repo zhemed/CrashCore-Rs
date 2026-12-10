@@ -185,6 +185,19 @@ fn h2_pool() -> &'static tokio::sync::Mutex<HashMap<String, H2Sender>> {
     H2_POOL.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
 }
 
+/// WAN 切换后清空所有复用的 DNS 上游连接，避免继续用旧源地址/旧路由上的连接。
+pub async fn clear_pools() {
+    if let Some(pool) = TCP_DNS_POOL.get() {
+        pool.lock().await.clear();
+    }
+    if let Some(pool) = TLS_DNS_POOL.get() {
+        pool.lock().await.clear();
+    }
+    if let Some(pool) = H2_POOL.get() {
+        pool.lock().await.clear();
+    }
+}
+
 async fn new_h2_sender(
     address: SocketAddr,
     server_name: &str,

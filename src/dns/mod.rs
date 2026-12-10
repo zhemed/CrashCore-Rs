@@ -31,6 +31,10 @@ use self::wire::{
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_DNS_MESSAGE: usize = 65535;
 const DEFAULT_CACHE_CAPACITY: usize = 1024;
+/// WAN 切换/上游污染时，负缓存只保留很短时间，避免几分钟打不开。
+const NEGATIVE_CACHE_TTL_SECS: u32 = 5;
+/// DNS 服务器域名解析结果缓存时间；WAN 切换时也会主动清空。
+const SERVER_ADDR_CACHE_TTL_SECS: u64 = 300;
 
 /// 一次 DNS 查询的上下文（规则匹配用）。
 #[derive(Debug, Clone, Default)]
@@ -257,7 +261,7 @@ pub struct DnsService {
     reverse_mapping_enabled: bool,
     query_id: AtomicU16,
     /// DNS 上游域名解析缓存（DoT/DoH 的 server 主机名）。
-    server_addr_cache: Mutex<HashMap<String, SocketAddr>>,
+    server_addr_cache: Mutex<HashMap<String, (SocketAddr, Instant)>>,
 }
 
 impl DnsService {
@@ -424,6 +428,19 @@ impl DnsService {
     }
 
     /// fakeip 反查：地址 → 域名。
+    /// WAN 切换等场景主动清空 DNS 与上游连接缓存。
+    pub fn clear_caches(&self) {
+        if let Ok(mut cache) = self.cache.lock() {
+            cache.entries.clear();
+        }
+        if let Ok(mut cache) = self.server_addr_cache.lock() {
+            cache.clear();
+        }
+        if let Ok(mut reverse) = self.reverse.lock() {
+            reverse.clear();
+        }
+    }
+
     pub fn fakeip_domain(&self, address: IpAddr) -> Option<String> {
         let IpAddr::V4(address) = address else {
             return None;
@@ -606,7 +623,22 @@ impl DnsService {
                         "dns: exchange {domain} via {} failed: {err:#}",
                         transport.tag()
                     ));
-                    return wire::error_response(&query, RCODE_SERVFAIL);
+                    // 一个上游失败不能直接拖死整条查询：继续尝试下一条规则；
+                    // 所有规则都失败后，若配置了不同的 default_server，再兜底一次。
+                    if rule_index_used.is_none() {
+                        return wire::error_response(&query, RCODE_SERVFAIL);
+                    }
+                    rule_index = next_start;
+                    if rule_index >= self.rules.len() {
+                        let default_is_different = self
+                            .default_server
+                            .as_deref()
+                            .is_some_and(|server| server != server_tag);
+                        if !default_is_different {
+                            return wire::error_response(&query, RCODE_SERVFAIL);
+                        }
+                    }
+                    continue;
                 }
             };
             wire::set_id(&mut response, query.id);
@@ -649,8 +681,13 @@ impl DnsService {
             if !options.disable_cache && !transport.is_fakeip() {
                 let rcode = wire::response_rcode(&response);
                 if rcode == RCODE_SUCCESS || rcode == RCODE_NXDOMAIN {
+                    let cache_ttl = if rcode == RCODE_NXDOMAIN {
+                        ttl.min(NEGATIVE_CACHE_TTL_SECS)
+                    } else {
+                        ttl
+                    };
                     if let Ok(mut cache) = self.cache.lock() {
-                        cache.put(cache_key, response.clone(), ttl);
+                        cache.put(cache_key, response.clone(), cache_ttl);
                     }
                 }
             }
@@ -716,12 +753,11 @@ impl DnsService {
             });
         };
         let cache_key = format!("{host}:{port}");
-        if let Some(address) = self
-            .server_addr_cache
-            .lock()
-            .ok()
-            .and_then(|cache| cache.get(&cache_key).copied())
-        {
+        if let Some(address) = self.server_addr_cache.lock().ok().and_then(|cache| {
+            cache
+                .get(&cache_key)
+                .and_then(|(address, expires)| (*expires > Instant::now()).then_some(*address))
+        }) {
             return Ok(address);
         }
         let transport = resolver
@@ -758,7 +794,13 @@ impl DnsService {
             .ok_or_else(|| anyhow::anyhow!("no address found for dns server host {host}"))?;
         let address = SocketAddr::new(address, *port);
         if let Ok(mut cache) = self.server_addr_cache.lock() {
-            cache.insert(cache_key, address);
+            cache.insert(
+                cache_key,
+                (
+                    address,
+                    Instant::now() + Duration::from_secs(SERVER_ADDR_CACHE_TTL_SECS),
+                ),
+            );
         }
         log::debug(&format!("dns: resolved server host {host} -> {address}"));
         Ok(address)
