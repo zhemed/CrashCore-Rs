@@ -132,6 +132,9 @@ CLI、版本号、配置子集、日志格式与崩溃诊断见 [docs/kernel-int
     AdGuard 规则项、逻辑规则、网卡地址项会报错。
 11. 出站代理协议只有 hysteria2，不支持 ss/vmess/trojan 等。
 
+已知但暂不做的优化（UDP 批处理、连接上限行为、Brutal 时间基准等）见
+[docs/backlog.md](docs/backlog.md)。
+
 ## 目录结构
 
 ```
@@ -143,7 +146,7 @@ src/
   sniff.rs quic_sniff.rs srs.rs ruleset.rs     sniff、QUIC 嗅探、.srs、规则集
   cidr.rs tls_client.rs log.rs crash.rs        CIDR、rustls 配置、日志、崩溃诊断
   allocator.rs lib.rs main.rs                  大块内存分配器、库入口、二进制入口
-docs/    scope.md（范围决策）、kernel-interface.md（管理器契约）
+docs/    scope.md（范围决策）、kernel-interface.md（管理器契约）、backlog.md（待办）
 tools/   build.sh、pack.sh + 6 个端到端测试脚本
 tests/   parser_fuzz.rs、quic_0rtt.rs、fixtures/
 ```
