@@ -1,6 +1,10 @@
 # 待办（已知但暂不做的优化）
 
-记录 0.13.5 之后发现、评估过但没动手的项。每条都带现状数据和验证方式，捡起来时不用重新摸底。
+记录 0.13.5 / 0.13.6 之后发现、评估过但没动手的项。每条都带现状数据和验证方式，捡起来时不用重新摸底。
+
+> 已闭环，别再当待办：0.13.5 修 hysteria2 UDP 多会话分片重组 + worker 线程默认 2；
+> 0.13.6 加入站连接/流上限（mixed/direct/tproxy UDP）、超长 UDP 报文不再卡住接收循环、
+> DNS 应答校验、HTTP 头注入拦截、nofile 软上限提升。
 
 ## 1. UDP 路径批处理：recvmmsg/sendmmsg + 减少任务跳数
 
@@ -17,20 +21,9 @@
 
 **风险**：收包循环与 flow 表耦合、顺序与背压语义要保证；建议单开一轮、只动这一条链路。
 
-**验证**：先把本次用的 netns 基准固化成 `tools/bench.sh`（未提交），再对比 µs/包 与 pps；目标 <10µs/包。
+**验证**：基准拓扑（netns + TPROXY，见 `/tmp/ccbench/bench2.sh` 的思路）对比 µs/包 与 pps；目标 <10µs/包。
 
-## 2. TCP 连接上限触顶时的行为
-
-**现状**：`serve_tcp` 超限时直接 `continue` 丢掉已 accept 的 socket，客户端表现为页面卡住/重试，
-日志只有 debug 且每 1000 次才打一条，现场很难判断是"限流"还是"网络断了"。
-
-**做法**：显式 RST（`SO_LINGER=0` + close）或至少 warn 一条；顺带复核 256/96 两个上限是否仍合适。
-
-**位置**：`src/inbound/tproxy.rs`（`ConnectionLimiter`、`serve_tcp`）。
-
-**验证**：并发压 300 条连接，看客户端报错类型是否立刻可见、RSS 是否仍在上限内。
-
-## 3. Brutal ACK 率的时间基准
+## 2. Brutal ACK 率的时间基准
 
 **现状**：`ack_rate()` 用 `start + srtt` 冒充"现在"，没用 `on_ack`/`on_congestion_event` 的真实
 `now`，统计窗口最多偏几百毫秒；只会轻微影响窗口补偿，不是功能问题。
@@ -41,17 +34,49 @@
 
 **验证**：现有 `brutal_*` 单测 + 一轮 VPS 单流吞吐对比。
 
-## 4. 路由器上 A/B 确认 0.13.5 的 worker 默认值
+## 3. 路由器真机复核（0.13.5 默认值 + 0.13.6 限流）
 
-**现状**：默认已从"核数"改为 `min(核数-1, 2)`，结论来自 aarch64 8 核 VM；
-iKuai（Cortex-A53）的核间代价不同，需要在真机复核。
+**现状**：worker 默认值、连接/流上限、超长报文行为都来自 aarch64 8 核 VM，
+iKuai（Cortex-A53）的核间代价与 fd 上限不同，需要真机确认。
 
-**做法**：同一套测试在路由器上跑 `CRASHCORE_WORKER_THREADS=2` 与 `4`（或 `1`），
-对比 UDP 并发回显成功率、单流吞吐、RSS、CPU。
+**做法**：
+1. 用 `CRASHCORE_WORKER_THREADS=1/2/4` 各跑一轮，对比 UDP 并发回显、单流吞吐、RSS、CPU；
+2. 确认 `RLIMIT_NOFILE` 实际值（看启动日志 `RLIMIT_NOFILE soft limit` 或 `/proc/PID/limits`），
+   若硬上限只有 1024，按第 4.6 条让管理器抬到 4096；
+3. 在 MTU 9000 的内网发一个大 UDP 包，确认不再拖慢其它 UDP 流量。
 
-**验证**：`tools/test-hy2.sh` 的并发项 + 一次单流下载测速。
+**验证**：`tools/test-hy2.sh` 并发项 + 一次单流测速 + 大包注入。
 
----
+## 4. 低优先遗留（0.13.6 审查，已知不严重）
 
-备注：4KB 级 UDP 报文（需 IP 分片）实测 86µs/包、约 10k pps，但生产 QUIC 报文 ≤1500B，
-只要不超 MTU 就不是问题，暂不列待办。
+### 4.1 tproxy 自环
+
+局域网扫到 tproxy 监听端口（7893）时，连接会被当成代理请求、目标就是监听地址本身，
+形成自环（最多 256 条，受 TCP 限流约束）。做法：启动时记下本进程监听的地址集，
+目标命中时直接拒绝。**位置**：`src/inbound/tproxy.rs`。
+
+### 4.2 DNS 内部事务 ID 随机化
+
+内部 ID 目前顺序递增（`udp_transport::register`），靠 0.13.6 的应答校验兜底。
+改成随机/哈希生成可再加一层纵深防御。**位置**：`src/dns/udp_transport.rs`。
+
+### 4.3 direct 入站每查询 spawn 一个任务
+
+DNS UDP 查询每个数据报 spawn 一个任务，洪泛时任务量级 = qps × 上游超时（有超时兜底）。
+可换信号量/固定 worker 收敛。**位置**：`src/inbound/direct.rs`。
+
+### 4.4 `build_query` 对超长 label 截断
+
+`Name::encode` 用 `label.len() as u8`，>255 字节的标签会被截断成畸形查询（不崩，连接会失败）。
+做法：构造查询前校验标签/总长度并返回明确错误。**位置**：`src/dns/wire.rs`。
+
+### 4.5 mixed 握手 idle 超时
+
+已用连接上限挡住 fd 耗尽；再加"首字节/首请求"超时能更快回收半开连接。
+注意别误杀合法空闲的 CONNECT 隧道（只在握手阶段计时）。**位置**：`src/inbound/mixed/`。
+
+### 4.6 管理器侧抬高 `ulimit -n`
+
+ShellCrash-Rs 的 `kernel-supervisor.sh` 拉起内核前没有 `ulimit -n`，内核继承的软上限常见是
+1024（0.13.6 已尽量把软上限提到硬上限并告警）。建议管理器显式 `ulimit -n 4096`，
+让 tproxy UDP 流表回到 3456。**位置**：ShellCrash-Rs 仓库，非本仓库。

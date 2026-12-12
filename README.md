@@ -137,7 +137,7 @@ CLI、版本号、配置子集、日志格式与崩溃诊断见 [docs/kernel-int
     AdGuard 规则项、逻辑规则、网卡地址项会报错。
 12. 出站代理协议只有 hysteria2，不支持 ss/vmess/trojan 等。
 
-已知但暂不做的优化（UDP 批处理、连接上限行为、Brutal 时间基准等）见
+已知但暂不做的优化（UDP 批处理、DNS ID 随机化、真机复核、管理器 `ulimit -n` 等）见
 [docs/backlog.md](docs/backlog.md)。
 
 ## 目录结构
