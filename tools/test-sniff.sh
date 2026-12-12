@@ -249,11 +249,15 @@ except Exception as e:
     print("handshake-failed:%s" % type(e).__name__)
 EOF
 )
-if [ "$TLS_BLOCKED" = "handshake-failed:SSLEOFError" ] || [ "$TLS_BLOCKED" = "handshake-failed:ConnectionResetError" ] || [ "$TLS_BLOCKED" = "handshake-failed:TimeoutError" ]; then
+# 被 reject 的连接在客户端可能表现为 EOF / RST / 超时 / 对端干净关闭（ZeroReturn）四种之一。
+case "$TLS_BLOCKED" in
+handshake-failed:SSLEOFError|handshake-failed:ConnectionResetError|handshake-failed:TimeoutError|handshake-failed:SSLZeroReturnError)
     pass "TLS SNI 嗅探 → 域名规则 REJECT（$TLS_BLOCKED）"
-else
+    ;;
+*)
     fail "TLS SNI 嗅探（$TLS_BLOCKED）"
-fi
+    ;;
+esac
 
 # 4. TLS 放行 → 握手成功
 TLS_ALLOWED=$(ip netns exec "$CLI_NS" python3 - <<'EOF'

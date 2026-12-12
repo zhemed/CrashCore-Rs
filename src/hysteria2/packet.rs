@@ -4,7 +4,10 @@
 //! `sessionID(4) | packetID(2) | fragID(1) | fragCount(1) | addrLen(varint) | addr | data`
 //!
 //! - 发送：单条 datagram 超过 QUIC datagram 上限时按 `fragID/fragCount` 切片；
-//! - 接收：按 packetID 聚合分片，全部到齐后拼成原始数据报；10 秒未到齐丢弃。
+//! - 接收：按 (sessionID, packetID) 聚合分片，全部到齐后拼成原始数据报；10 秒未到齐丢弃。
+//!
+//! 注意 packetID 是**每个 session 各自从 0 开始**的，不同 session 会同时出现相同 packetID；
+//! 只按 packetID 聚合会把并发会话的分片搅在一起（丢包、串会话），因此 key 必须带 sessionID。
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -66,10 +69,10 @@ struct DefragEntry {
     parts: Vec<Option<Vec<u8>>>,
 }
 
-/// 按 packetID 聚合分片。
+/// 按 (sessionID, packetID) 聚合分片。
 #[derive(Default)]
 pub struct UdpDefragger {
-    entries: HashMap<u16, DefragEntry>,
+    entries: HashMap<(u32, u16), DefragEntry>,
 }
 
 impl UdpDefragger {
@@ -87,21 +90,17 @@ impl UdpDefragger {
         {
             return None;
         }
+        let key = (message.session_id, message.packet_id);
         self.expire();
-        if !self.entries.contains_key(&message.packet_id)
-            && self.entries.len() >= MAX_PENDING_PACKETS
-        {
+        if !self.entries.contains_key(&key) && self.entries.len() >= MAX_PENDING_PACKETS {
             return None;
         }
-        let entry = self
-            .entries
-            .entry(message.packet_id)
-            .or_insert_with(|| DefragEntry {
-                created: Instant::now(),
-                fragment_count: message.fragment_count,
-                destination: message.address.clone(),
-                parts: vec![None; message.fragment_count as usize],
-            });
+        let entry = self.entries.entry(key).or_insert_with(|| DefragEntry {
+            created: Instant::now(),
+            fragment_count: message.fragment_count,
+            destination: message.address.clone(),
+            parts: vec![None; message.fragment_count as usize],
+        });
         if entry.fragment_count != message.fragment_count {
             // 分片规格变化：以最新一次为准。
             entry.fragment_count = message.fragment_count;
@@ -115,14 +114,14 @@ impl UdpDefragger {
         if entry.parts.iter().any(Option::is_none) {
             return None;
         }
-        let entry = self.entries.remove(&message.packet_id)?;
+        let entry = self.entries.remove(&key)?;
         let mut data = Vec::new();
         for part in entry.parts {
             data.extend_from_slice(part.as_deref().unwrap_or_default());
         }
         Some(UdpMessage {
-            session_id: message.session_id,
-            packet_id: message.packet_id,
+            session_id: key.0,
+            packet_id: key.1,
             fragment_id: 0,
             fragment_count: 1,
             address: entry.destination,
@@ -206,5 +205,50 @@ mod tests {
         message.fragment_count = 2;
         message.fragment_id = 5;
         assert!(defragger.feed(message).is_none());
+    }
+
+    #[test]
+    fn concurrent_sessions_with_same_packet_id_do_not_collide() {
+        // 两个会话的 packetID 都从 0 开始，分片交错到达时不能互相覆盖。
+        let a = fragment_message(
+            &UdpMessage {
+                session_id: 1,
+                packet_id: 0,
+                fragment_id: 0,
+                fragment_count: 1,
+                address: "8.8.8.8:53".to_string(),
+                data: vec![0xAAu8; 3000],
+            },
+            1200,
+        );
+        let b = fragment_message(
+            &UdpMessage {
+                session_id: 2,
+                packet_id: 0,
+                fragment_id: 0,
+                fragment_count: 1,
+                address: "1.1.1.1:53".to_string(),
+                data: vec![0xBBu8; 3000],
+            },
+            1200,
+        );
+        assert!(a.len() > 1 && b.len() > 1);
+        assert_eq!(a.len(), b.len(), "两个会话的分片数应相同，便于交错喂入");
+
+        let mut defragger = UdpDefragger::new();
+        let mut assembled = Vec::new();
+        for (index, _) in a.iter().enumerate() {
+            for message in [&a[index], &b[index]] {
+                if let Some(done) = defragger.feed((*message).clone()) {
+                    assembled.push(done);
+                }
+            }
+        }
+        assembled.sort_by_key(|message| message.session_id);
+        assert_eq!(assembled.len(), 2, "两个会话都应重组出完整数据报");
+        assert_eq!(assembled[0].session_id, 1);
+        assert_eq!(assembled[0].data, vec![0xAAu8; 3000]);
+        assert_eq!(assembled[1].session_id, 2);
+        assert_eq!(assembled[1].data, vec![0xBBu8; 3000]);
     }
 }

@@ -131,6 +131,24 @@ fn load_config(options: &Options) -> anyhow::Result<config::Config> {
     anyhow::bail!("missing config: use -c <file> or -C <directory>")
 }
 
+/// 默认 worker 线程上限。
+///
+/// 单条 TCP/UDP 流的处理会在「收包任务 → 流任务 → 回写任务」之间接力，核数 ≥ 3 时这些
+/// 任务会被分到不同核上，跨核唤醒/缓存失效反而更贵：实测 8 核机器上 UDP 转发
+/// 2 worker 比 8 worker 省约一半 CPU、pps 高约一倍，而 TCP/QUIC 吞吐不变。
+const MAX_DEFAULT_WORKERS: usize = 2;
+
+/// 解析 worker 线程数：环境变量优先，否则给内核软中断留一个核，最多 2 个。
+fn resolve_worker_threads(raw: Option<&str>, available: usize) -> usize {
+    if let Some(workers) = raw
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|workers| *workers > 0)
+    {
+        return workers;
+    }
+    available.saturating_sub(1).clamp(1, MAX_DEFAULT_WORKERS)
+}
+
 fn print_version() {
     let target = format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS);
     println!("CrashCore-Rs version {KERNEL_VERSION}");
@@ -216,10 +234,17 @@ fn command_run(options: &Options) -> i32 {
             return 1;
         }
     };
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-    {
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all();
+    let available = std::thread::available_parallelism()
+        .map(|count| count.get())
+        .unwrap_or(2);
+    let workers = resolve_worker_threads(
+        std::env::var("CRASHCORE_WORKER_THREADS").ok().as_deref(),
+        available,
+    );
+    builder.worker_threads(workers);
+    let runtime = match builder.build() {
         Ok(runtime) => runtime,
         Err(err) => {
             log::fatal(&format!("create runtime: {err}"));
@@ -232,5 +257,31 @@ fn command_run(options: &Options) -> i32 {
             log::fatal(&format!("initialize: {err:#}"));
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::{resolve_worker_threads, MAX_DEFAULT_WORKERS};
+
+    #[test]
+    fn default_leaves_one_core_and_caps_at_two() {
+        assert_eq!(resolve_worker_threads(None, 1), 1);
+        assert_eq!(resolve_worker_threads(None, 2), 1);
+        assert_eq!(resolve_worker_threads(None, 3), MAX_DEFAULT_WORKERS);
+        assert_eq!(resolve_worker_threads(None, 8), MAX_DEFAULT_WORKERS);
+    }
+
+    #[test]
+    fn env_override_wins() {
+        assert_eq!(resolve_worker_threads(Some("4"), 8), 4);
+        assert_eq!(resolve_worker_threads(Some(" 1 "), 8), 1);
+    }
+
+    #[test]
+    fn invalid_override_falls_back_to_default() {
+        assert_eq!(resolve_worker_threads(Some("0"), 4), 2);
+        assert_eq!(resolve_worker_threads(Some("abc"), 4), 2);
+        assert_eq!(resolve_worker_threads(Some(""), 4), 2);
     }
 }

@@ -29,6 +29,7 @@ sing-box 配置子集的 **Rust 重写内核**，替换 iKuai arm64 路由器上
 | 0.11.0–0.11.4 | 12-04 | M13：Brutal、TLS 恢复/0-RTT、连接复用；请求流水线、`TCP_NODELAY` |
 | 0.12.0–0.12.8 | 12-04~05 | 资源上限、DNS UDP 多路复用/EDNS/TC 回退、WAN 切换恢复、fakeip 容量可配 |
 | 0.13.0–0.13.4 | 12-05~11 | mmap 分配器、连接/QUIC 窗口上限、UDP 缓冲池、DNS 上游 fallback、QUIC 单流窗口 4MB |
+| 0.13.5 | 12-13 | UDP 多会话分片重组修复（并发流丢包/串包）、worker 线程默认降到 2（UDP 转发 CPU 约减半） |
 
 早期里程碑（M1–M8）没有单独打 tag，编号与版本对照见 [docs/scope.md](docs/scope.md)。
 
@@ -45,9 +46,18 @@ tools/pack.sh                                   # → dist/CrashCore-linux-aarch
 
 仓库不使用 GitHub CI：构建、打包、发布都在本地完成，产物按需提交或上传。
 
+运行参数（环境变量）：
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `CRASHCORE_WORKER_THREADS` | `min(核数-1, 2)` | tokio worker 线程数。单条流的处理要在「收包 → 流 → 回写」三个任务间接力，核数 ≥3 时这些任务被分到不同核，跨核唤醒比干活还贵：实测 8 核机器 UDP 转发 2 worker 比 8 worker 少用约一半 CPU、pps 高约一倍，TCP/QUIC 吞吐不变；大机器可用该变量调高 |
+| `CRASHCORE_CRASH_LOG` | `/tmp/ShellCrash/CrashCore-crash.log` | 崩溃日志路径 |
+
+测试（单测 + netns 端到端）：
+
 | 测试 | 覆盖 | 项数 |
 |---|---|---|
-| `cargo test` | 配置合并/校验、路由、cmsg、DNS 报文、`.srs` 等单测 | 106 |
+| `cargo test` | 配置合并/校验、路由、cmsg、DNS 报文、`.srs`、分片重组等单测 | 110 |
 | `cargo test --test parser_fuzz` | 解析器随机输入不 panic | 2 |
 | `cargo test --test quic_0rtt` | 会话恢复 + 0-RTT 数据 | 1 |
 | `tools/test-tproxy.sh` | TProxy TCP/UDP、`SO_MARK`、透明写回 | 9 |
