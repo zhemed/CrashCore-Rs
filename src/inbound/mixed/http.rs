@@ -274,6 +274,10 @@ async fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, ReadError> 
         let Some((name, value)) = line.split_once(':') else {
             return Err(ReadError::Malformed);
         };
+        // 只按 "\r\n" 分行时，值里可能夹着裸 '\n'（HTTP 走私/头注入）；转发前直接拒绝。
+        if value.contains(['\r', '\n']) || name.contains(['\r', '\n']) {
+            return Err(ReadError::Malformed);
+        }
         headers.push((name.trim().to_string(), value.trim().to_string()));
     }
     let body_prefix = buffer[header_end + 4..].to_vec();

@@ -845,7 +845,7 @@ impl DnsService {
                     .exchange_udp_raw(*address, *mark, payload, domain)
                     .await?;
                 let mut parsed =
-                    wire::ParsedResponse::new(&mut response).context("parse dns response")?;
+                    parse_checked_response(&mut response, query).context("parse dns response")?;
                 let ttl = parsed.apply_ttl(options.rewrite_ttl);
                 let addresses = parsed.addresses();
                 Ok((response, ttl, addresses))
@@ -863,7 +863,7 @@ impl DnsService {
                 .map_err(|_| anyhow::anyhow!("dns tcp upstream timeout"))??;
                 let mut response = response;
                 let mut parsed =
-                    wire::ParsedResponse::new(&mut response).context("parse dns response")?;
+                    parse_checked_response(&mut response, query).context("parse dns response")?;
                 let ttl = parsed.apply_ttl(options.rewrite_ttl);
                 let addresses = parsed.addresses();
                 Ok((response, ttl, addresses))
@@ -887,7 +887,7 @@ impl DnsService {
                 .map_err(|_| anyhow::anyhow!("dns tls upstream timeout"))??;
                 let mut response = response;
                 let mut parsed =
-                    wire::ParsedResponse::new(&mut response).context("parse dns response")?;
+                    parse_checked_response(&mut response, query).context("parse dns response")?;
                 let ttl = parsed.apply_ttl(options.rewrite_ttl);
                 let addresses = parsed.addresses();
                 Ok((response, ttl, addresses))
@@ -912,7 +912,7 @@ impl DnsService {
                 .map_err(|_| anyhow::anyhow!("dns https upstream timeout"))??;
                 let mut response = response;
                 let mut parsed =
-                    wire::ParsedResponse::new(&mut response).context("parse dns response")?;
+                    parse_checked_response(&mut response, query).context("parse dns response")?;
                 let ttl = parsed.apply_ttl(options.rewrite_ttl);
                 let addresses = parsed.addresses();
                 Ok((response, ttl, addresses))
@@ -1098,6 +1098,18 @@ fn dns_server_name(server: &config::DnsServer) -> String {
         return server.tls.server_name.clone();
     }
     server.server.clone()
+}
+
+/// 解析上游应答并校验它属于本次查询（ID/QR/opcode/QNAME/QTYPE/QCLASS）。
+fn parse_checked_response<'a>(
+    response: &'a mut [u8],
+    query: &wire::Query,
+) -> anyhow::Result<wire::ParsedResponse<'a>> {
+    let parsed = wire::ParsedResponse::new(response)?;
+    if !parsed.matches_query(query) {
+        anyhow::bail!("dns response does not match query (possible spoofing)");
+    }
+    Ok(parsed)
 }
 
 fn is_address_query(qtype: u16) -> bool {

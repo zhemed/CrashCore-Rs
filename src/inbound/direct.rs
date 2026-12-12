@@ -13,9 +13,14 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 
 use crate::config;
+use crate::inbound::ConnectionLimiter;
 use crate::log;
 use crate::net;
 use crate::router::{ConnMeta, Network, RouteDecision, Router};
+
+/// direct（DNS 劫持口）并发上限：DNS over TCP 并发一般个位数，留 64 足够。
+const MAX_CONNECTIONS: usize = 64;
+const MAX_CONNECTIONS_PER_CLIENT: usize = 16;
 
 pub fn start(
     router: Arc<Router>,
@@ -52,13 +57,22 @@ pub fn start(
 }
 
 async fn serve_tcp(router: Arc<Router>, tag: String, listener: tokio::net::TcpListener) {
+    let limiter = Arc::new(ConnectionLimiter::new(
+        "direct",
+        MAX_CONNECTIONS,
+        MAX_CONNECTIONS_PER_CLIENT,
+    ));
     let mut failures: u32 = 0;
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
                 failures = 0;
                 let _ = stream.set_nodelay(true);
+                if !limiter.try_acquire(peer.ip()) {
+                    continue;
+                }
                 let Ok(destination) = stream.local_addr() else {
+                    limiter.release(peer.ip());
                     continue;
                 };
                 let meta = ConnMeta {
@@ -78,14 +92,17 @@ async fn serve_tcp(router: Arc<Router>, tag: String, listener: tokio::net::TcpLi
                     RouteDecision::HijackDns => {
                         let dns = router.dns();
                         let ctx = meta.dns_context();
+                        let limiter = limiter.clone();
                         tokio::spawn(async move {
                             if let Err(err) = dns.handle_tcp_connection(stream, &ctx).await {
                                 log::debug(&format!("dns tcp connection closed: {err}"));
                             }
+                            limiter.release(peer.ip());
                         });
                     }
                     RouteDecision::Reject => {
                         log::debug(&format!("direct inbound[{tag}]: rejected {peer}"));
+                        limiter.release(peer.ip());
                     }
                     RouteDecision::Route(outbound) => {
                         log::error(&format!(
@@ -93,6 +110,7 @@ async fn serve_tcp(router: Arc<Router>, tag: String, listener: tokio::net::TcpLi
                              direct inbound only supports hijack-dns",
                             outbound.tag()
                         ));
+                        limiter.release(peer.ip());
                     }
                 }
             }

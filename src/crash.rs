@@ -63,6 +63,51 @@ fn enable_exception_trace() {
     let _ = std::fs::write("/proc/sys/debug/exception-trace", "1\n");
 }
 
+/// 尽量把 `RLIMIT_NOFILE` 软限制提到硬限制（最多 65535）。
+///
+/// 内核每条 TCP 连接 / 每条 UDP 流都占 fd；管理器启动内核时通常不会显式 `ulimit -n`，
+/// 继承下来的软限制常见是 1024。软限制提不上去时（硬限制也就这么小），下游会按实际
+/// 上限收紧流表（见 `nofile_soft_limit`）。
+fn raise_nofile_limit() -> u64 {
+    unsafe {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return 0;
+        }
+        let max = limit.rlim_max.min(u64::MAX as libc::rlim_t);
+        let target = max.min(65_535);
+        if limit.rlim_cur < target {
+            let new_limit = libc::rlimit {
+                rlim_cur: target,
+                rlim_max: limit.rlim_max,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &new_limit);
+        }
+        read_nofile_limit().unwrap_or(target)
+    }
+}
+
+/// 当前进程的 `RLIMIT_NOFILE` 软限制（读取失败返回 None）。
+pub fn nofile_soft_limit() -> Option<u64> {
+    read_nofile_limit()
+}
+
+fn read_nofile_limit() -> Option<u64> {
+    unsafe {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return None;
+        }
+        Some(limit.rlim_cur)
+    }
+}
+
 /// 信号处理：只做 write(2)，不分配内存、不加锁。
 extern "C" fn fatal_signal_handler(sig: libc::c_int) {
     let fd = CRASH_FD.load(Ordering::Relaxed);
@@ -144,6 +189,14 @@ fn install_panic_hook() {
 /// 初始化崩溃诊断（在日志初始化之后调用一次）。
 pub fn init() {
     enable_core_dumps();
+    let nofile = raise_nofile_limit();
+    if nofile < 512 {
+        crate::log::warn(&format!(
+            "crash: RLIMIT_NOFILE soft limit is only {nofile}; connection/flow caps will be tight (raise ulimit -n if possible)"
+        ));
+    } else {
+        crate::log::debug(&format!("crash: RLIMIT_NOFILE soft limit = {nofile}"));
+    }
     enable_exception_trace();
     match open_crash_log() {
         Some(fd) => {

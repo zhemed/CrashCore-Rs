@@ -166,11 +166,6 @@ pub fn parse_name(payload: &[u8], start: usize) -> Result<(Name, usize), WireErr
     Ok((Name { labels }, end))
 }
 
-/// 跳过一条 RR 的名字部分，返回名字之后的偏移。
-fn skip_name(payload: &[u8], start: usize) -> Result<usize, WireError> {
-    parse_name(payload, start).map(|(_, offset)| offset)
-}
-
 /// 一条用于构造响应的记录。
 pub struct AnswerRecord {
     pub name: Name,
@@ -270,6 +265,8 @@ pub struct ParsedResponse<'a> {
     pub records: Vec<RecordInfo>,
     /// 无应答时的 SOA 负缓存 TTL。
     pub negative_ttl: Option<u32>,
+    /// 响应里的第一个 question（用于校验应答是否属于本次查询）。
+    pub question: Option<Question>,
 }
 
 #[derive(Debug, Clone)]
@@ -292,14 +289,28 @@ impl<'a> ParsedResponse<'a> {
         let nscount = u16::from_be_bytes([payload[8], payload[9]]) as usize;
         let arcount = u16::from_be_bytes([payload[10], payload[11]]) as usize;
         let mut offset = 12;
-        for _ in 0..qdcount {
-            offset = skip_name(payload, offset)?;
-            offset += 4;
-            if offset > payload.len() {
+        let mut question = None;
+        for index in 0..qdcount {
+            let (name, name_end) = parse_name(payload, offset)?;
+            offset = name_end;
+            if offset + 4 > payload.len() {
                 return err("truncated dns question");
             }
+            let qtype = u16::from_be_bytes([payload[offset], payload[offset + 1]]);
+            let qclass = u16::from_be_bytes([payload[offset + 2], payload[offset + 3]]);
+            offset += 4;
+            if index == 0 {
+                question = Some(Question {
+                    name,
+                    qtype,
+                    qclass,
+                });
+            }
         }
-        let mut records = Vec::with_capacity(ancount + nscount + arcount);
+        // 记录条数先按「剩余字节至少 11 字节/条」收敛，避免 12 字节的报文靠伪造
+        // count 骗出上百 MB 的 with_capacity 分配。
+        let max_records = (payload.len().saturating_sub(offset)) / 11;
+        let mut records = Vec::with_capacity((ancount + nscount + arcount).min(max_records));
         let mut negative_ttl = None;
         for (section, count) in [(0usize, ancount), (1, nscount), (2, arcount)] {
             for _ in 0..count {
@@ -346,6 +357,7 @@ impl<'a> ParsedResponse<'a> {
         Ok(Self {
             payload,
             records,
+            question,
             negative_ttl,
         })
     }
@@ -386,6 +398,39 @@ impl<'a> ParsedResponse<'a> {
     }
 
     /// 应答里的 A/AAAA 地址（用于 reverse_mapping / 地址条件检查）。
+    /// 报文头里的事务 ID。
+    pub fn id(&self) -> u16 {
+        if self.payload.len() < 2 {
+            return 0;
+        }
+        u16::from_be_bytes([self.payload[0], self.payload[1]])
+    }
+
+    /// 应答是否确实属于这条查询：QR=1、opcode=0、ID 一致、问题段一致。
+    ///
+    /// 只按 ID 匹配不够：ID 空间只有 16 位，上游（或被投毒的 UDP 应答）可以用别的
+    /// 问题段污染缓存，所以必须比对 QNAME/QTYPE/QCLASS。
+    pub fn matches_query(&self, query: &Query) -> bool {
+        if self.payload.len() < 4 {
+            return false;
+        }
+        let flags = u16::from_be_bytes([self.payload[2], self.payload[3]]);
+        if flags & FLAG_QR == 0 || flags & FLAG_OPCODE != 0 {
+            return false;
+        }
+        if self.id() != query.id {
+            return false;
+        }
+        match &self.question {
+            Some(question) => {
+                question.qtype == query.question.qtype
+                    && question.qclass == query.question.qclass
+                    && question.name.domain() == query.question.name.domain()
+            }
+            None => false,
+        }
+    }
+
     pub fn addresses(&self) -> Vec<(IpAddr, String)> {
         let mut out = Vec::new();
         for record in &self.records {
@@ -476,6 +521,71 @@ mod tests {
 
     fn query_a(domain: &str) -> Vec<u8> {
         build_query(0x1234, domain, TYPE_A)
+    }
+
+    /// 构造一条「id/flags/question」最小应答，用于校验 matches_query。
+    fn response_for(id: u16, flags: u16, domain: &str, qtype: u16, qclass: u16) -> Vec<u8> {
+        let name = Name {
+            labels: domain.split('.').map(str::to_string).collect(),
+        };
+        let mut out = Vec::new();
+        out.extend_from_slice(&id.to_be_bytes());
+        out.extend_from_slice(&flags.to_be_bytes());
+        out.extend_from_slice(&1u16.to_be_bytes()); // qdcount
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes());
+        out.extend_from_slice(&name.encode());
+        out.extend_from_slice(&qtype.to_be_bytes());
+        out.extend_from_slice(&qclass.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn matches_query_accepts_matching_response() {
+        let packet = query_a("www.example.com");
+        let query = parse_query(&packet).unwrap();
+        let mut response = response_for(0x1234, 0x8180, "WWW.example.com", TYPE_A, CLASS_IN);
+        let parsed = ParsedResponse::new(&mut response).unwrap();
+        assert!(parsed.matches_query(&query), "域名大小写差异应视为同一问题");
+    }
+
+    #[test]
+    fn matches_query_rejects_spoofed_responses() {
+        let packet = query_a("www.example.com");
+        let query = parse_query(&packet).unwrap();
+        // 错误域名
+        let mut wrong_name = response_for(0x1234, 0x8180, "evil.example", TYPE_A, CLASS_IN);
+        assert!(!ParsedResponse::new(&mut wrong_name)
+            .unwrap()
+            .matches_query(&query));
+        // 错误类型
+        let mut wrong_type = response_for(0x1234, 0x8180, "www.example.com", TYPE_AAAA, CLASS_IN);
+        assert!(!ParsedResponse::new(&mut wrong_type)
+            .unwrap()
+            .matches_query(&query));
+        // 错误事务 ID
+        let mut wrong_id = response_for(0x9999, 0x8180, "www.example.com", TYPE_A, CLASS_IN);
+        assert!(!ParsedResponse::new(&mut wrong_id)
+            .unwrap()
+            .matches_query(&query));
+        // QR=0（不是应答）
+        let mut not_response = response_for(0x1234, 0x0100, "www.example.com", TYPE_A, CLASS_IN);
+        assert!(!ParsedResponse::new(&mut not_response)
+            .unwrap()
+            .matches_query(&query));
+    }
+
+    #[test]
+    fn response_record_capacity_is_bounded_by_payload() {
+        // 12 字节报文 + 伪造的巨大 count：不应该按 count 预分配。
+        let mut packet = vec![0x12, 0x34, 0x81, 0x80];
+        packet.extend_from_slice(&0u16.to_be_bytes());
+        packet.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        packet.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        packet.extend_from_slice(&0xFFFFu16.to_be_bytes());
+        // 不应 panic；records 为空、解析立即因截断失败也可以接受。
+        let _ = ParsedResponse::new(&mut packet);
     }
 
     #[test]

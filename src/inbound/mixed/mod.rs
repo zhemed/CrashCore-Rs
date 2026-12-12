@@ -17,12 +17,16 @@ use anyhow::{Context, Result};
 use tokio::net::TcpStream;
 
 use crate::config;
+use crate::inbound::ConnectionLimiter;
 use crate::log;
 use crate::net;
 use crate::outbound::Endpoint;
 use crate::router::Router;
 
 const SOCKS_VERSION: u8 = 0x05;
+/// mixed 入站并发上限：按 fd 预算分配（tproxy 256 + direct 64 + 这里的 192）。
+const MAX_CONNECTIONS: usize = 192;
+const MAX_CONNECTIONS_PER_CLIENT: usize = 96;
 
 pub fn start(
     router: Arc<Router>,
@@ -46,19 +50,29 @@ async fn serve_tcp(
     listener: tokio::net::TcpListener,
     users: Vec<config::InboundUser>,
 ) {
+    let limiter = Arc::new(ConnectionLimiter::new(
+        "mixed",
+        MAX_CONNECTIONS,
+        MAX_CONNECTIONS_PER_CLIENT,
+    ));
     let mut failures: u32 = 0;
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
                 failures = 0;
                 let _ = stream.set_nodelay(true);
+                if !limiter.try_acquire(peer.ip()) {
+                    continue;
+                }
                 let users = users.clone();
                 let router = router.clone();
                 let tag = tag.clone();
+                let limiter = limiter.clone();
                 tokio::spawn(async move {
                     if let Err(err) = handle_connection(router, tag, stream, peer, users).await {
                         log::debug(&format!("mixed connection from {peer} closed: {err:#}"));
                     }
+                    limiter.release(peer.ip());
                 });
             }
             Err(err) => {

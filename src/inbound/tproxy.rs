@@ -5,8 +5,8 @@
 //! 会话一条流：出站 socket 收包后，用绑定到原始目的地址的透明 socket 写回客户端。
 
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::net::SocketAddr;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 
 use crate::config;
-use crate::inbound::handler;
+use crate::inbound::{handler, ConnectionLimiter};
 use crate::log;
 use crate::net::{self, OrigDstSocket};
 use crate::outbound::{Endpoint, UdpReturn, UdpSession};
@@ -32,67 +32,12 @@ const UDP_BUFFER_SIZE: usize = 4096;
 const UDP_BUFFER_POOL_MAX: usize = 1024;
 /// QUIC 嗅探最多缓存多少个数据报（ClientHello 跨包时的上限）。
 const MAX_SNIFF_PACKETS: usize = 8;
-/// UDP 流表上限，防止异常流量/扫描耗尽 fd 与内存。
+/// UDP 流表硬上限（实际值按 fd 预算缩放，见 `effective_udp_flow_limit`）。
 const MAX_UDP_FLOWS: usize = 4096;
 /// TCP 连接上限：防止下载器（如 Steam）开几百条连接把内存打爆。
 const MAX_TCP_CONNECTIONS: usize = 256;
 const MAX_TCP_CONNECTIONS_PER_CLIENT: usize = 96;
 
-struct ConnectionLimiter {
-    total: AtomicUsize,
-    per_client: Mutex<HashMap<IpAddr, usize>>,
-    rejected: AtomicU64,
-}
-
-impl ConnectionLimiter {
-    fn new() -> Self {
-        Self {
-            total: AtomicUsize::new(0),
-            per_client: Mutex::new(HashMap::new()),
-            rejected: AtomicU64::new(0),
-        }
-    }
-
-    /// 尝试占用一个连接名额；超限返回 false（调用方直接丢弃该连接）。
-    fn try_acquire(&self, client: IpAddr) -> bool {
-        if self.total.load(Ordering::Relaxed) >= MAX_TCP_CONNECTIONS {
-            self.note_rejected();
-            return false;
-        }
-        let mut per_client = self.per_client.lock().expect("tcp limiter poisoned");
-        let current = per_client.get(&client).copied().unwrap_or(0);
-        if current >= MAX_TCP_CONNECTIONS_PER_CLIENT {
-            drop(per_client);
-            self.note_rejected();
-            return false;
-        }
-        per_client.insert(client, current + 1);
-        drop(per_client);
-        self.total.fetch_add(1, Ordering::Relaxed);
-        true
-    }
-
-    fn release(&self, client: IpAddr) {
-        self.total.fetch_sub(1, Ordering::Relaxed);
-        let mut per_client = self.per_client.lock().expect("tcp limiter poisoned");
-        if let Some(current) = per_client.get_mut(&client) {
-            if *current <= 1 {
-                per_client.remove(&client);
-            } else {
-                *current -= 1;
-            }
-        }
-    }
-
-    fn note_rejected(&self) {
-        let count = self.rejected.fetch_add(1, Ordering::Relaxed) + 1;
-        if count <= 3 || count % 1000 == 0 {
-            log::debug(&format!(
-                "tproxy inbound: tcp connection limit reached (rejected={count})"
-            ));
-        }
-    }
-}
 /// 透明写回 socket 缓存上限：DNS 查询/重复流复用同一 (原始目的, 客户端) 的 socket。
 const WRITEBACK_CACHE_MAX: usize = 512;
 
@@ -162,7 +107,11 @@ pub fn start(
 }
 
 async fn serve_tcp(router: Arc<Router>, tag: String, listener: tokio::net::TcpListener) {
-    let limiter = Arc::new(ConnectionLimiter::new());
+    let limiter = Arc::new(ConnectionLimiter::new(
+        "tproxy",
+        MAX_TCP_CONNECTIONS,
+        MAX_TCP_CONNECTIONS_PER_CLIENT,
+    ));
     let mut failures: u32 = 0;
     loop {
         match listener.accept().await {
@@ -220,6 +169,8 @@ async fn serve_udp(router: Arc<Router>, tag: String, socket: OrigDstSocket, udp_
     // 4MiB 上限的接收缓冲池：只用 recv 缓冲，投递前精确拷贝成 payload，
     // 缓冲立即归还，空闲时最多占 4MiB。
     let mut buffer_pool: Vec<Vec<u8>> = Vec::with_capacity(UDP_BUFFER_POOL_MAX);
+    let udp_flow_limit = effective_udp_flow_limit();
+    let mut truncated: u64 = 0;
     loop {
         let mut buffer = buffer_pool
             .pop()
@@ -229,6 +180,18 @@ async fn serve_udp(router: Arc<Router>, tag: String, socket: OrigDstSocket, udp_
             Err(err) => {
                 if buffer_pool.len() < UDP_BUFFER_POOL_MAX {
                     buffer_pool.push(buffer);
+                }
+                // 超过 4096 字节的报文会被内核截断（MSG_TRUNC）。这是对端的问题，
+                // 不能按 IO 错误处理：以前这里 warn + sleep(20ms)，等于给整条 UDP
+                // 接收循环限速 50 包/秒（局域网任一大包就能卡住所有 UDP）。
+                if err.kind() == std::io::ErrorKind::InvalidData {
+                    truncated = truncated.saturating_add(1);
+                    if truncated <= 3 || truncated % 1000 == 0 {
+                        log::debug(&format!(
+                            "tproxy inbound[{tag}]: oversized udp datagram dropped (count={truncated})"
+                        ));
+                    }
+                    continue;
                 }
                 log::warn(&format!("tproxy inbound[{tag}]: udp receive failed: {err}"));
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -274,9 +237,9 @@ async fn serve_udp(router: Arc<Router>, tag: String, socket: OrigDstSocket, udp_
 
         {
             let flows = flows.lock().expect("udp flow table poisoned");
-            if flows.len() >= MAX_UDP_FLOWS {
+            if flows.len() >= udp_flow_limit {
                 log::debug(&format!(
-                    "tproxy inbound[{tag}]: too many udp flows (>= {MAX_UDP_FLOWS}), dropping {source} -> {original}"
+                    "tproxy inbound[{tag}]: too many udp flows (>= {udp_flow_limit}), dropping {source} -> {original}"
                 ));
                 continue;
             }
@@ -573,6 +536,14 @@ fn remove_flow(flows: &Arc<Mutex<HashMap<FlowKey, FlowHandle>>>, key: &FlowKey) 
     if let Ok(mut flows) = flows.lock() {
         flows.remove(key);
     }
+}
+
+/// 每条 UDP 流占 1 个透明回写 fd，流表上限要跟着 `RLIMIT_NOFILE` 走：
+/// 否则 UDP 扫描的几千条流就能把进程 fd 用光（DNS 与代理同进程，会一起挂）。
+fn effective_udp_flow_limit() -> usize {
+    let nofile = crate::crash::nofile_soft_limit().unwrap_or(1024) as usize;
+    // 给 TCP 入站上限（256+192+64）、监听 socket、DNS/QUIC 留 640 个 fd 的余量。
+    nofile.saturating_sub(640).clamp(256, MAX_UDP_FLOWS)
 }
 
 fn make_writeback(original: SocketAddr, client: SocketAddr) -> Result<UdpReturn> {

@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,11 +24,17 @@ use crate::outbound::{Endpoint, UdpReturn, UdpSession};
 use crate::router::{ConnMeta, Network, RouteDecision, Router};
 
 const UDP_CHANNEL_SIZE: usize = 128;
+/// 单条 UDP ASSOCIATE 的流上限：每条流占 1 个出站 socket + 任务，不设上限时
+/// 一个客户端就能把 fd 用光（DNS 与代理同进程，会连带整机断网）。
+const MAX_UDP_FLOWS: usize = 256;
 const UDP_FLOW_TIMEOUT: Duration = Duration::from_secs(300);
 /// 单个 SOCKS5 UDP 数据报上限（IPv4 理论 65507）。
 const MAX_UDP_DATAGRAM: usize = 65535;
 
 type FlowKey = (SocketAddr, Endpoint);
+
+/// 流表打满的计数（日志限速用）。
+static FLOW_REJECTS: AtomicU64 = AtomicU64::new(0);
 
 pub async fn associate(
     router: Arc<Router>,
@@ -136,6 +143,19 @@ async fn dispatch(
     if let Some(sender) = existing {
         let _ = sender.try_send(payload);
         return;
+    }
+
+    {
+        let flows = flows.lock().expect("socks5 udp flow table poisoned");
+        if flows.len() >= MAX_UDP_FLOWS {
+            let count = FLOW_REJECTS.fetch_add(1, Ordering::Relaxed) + 1;
+            if count <= 3 || count % 1000 == 0 {
+                log::debug(&format!(
+                    "socks5 udp: too many flows (>= {MAX_UDP_FLOWS}), dropping datagram to {destination} (rejected={count})"
+                ));
+            }
+            return;
+        }
     }
 
     let outbound = match router.decide(&meta) {

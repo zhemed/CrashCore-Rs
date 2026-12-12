@@ -30,6 +30,7 @@ sing-box 配置子集的 **Rust 重写内核**，替换 iKuai arm64 路由器上
 | 0.12.0–0.12.8 | 12-04~05 | 资源上限、DNS UDP 多路复用/EDNS/TC 回退、WAN 切换恢复、fakeip 容量可配 |
 | 0.13.0–0.13.4 | 12-05~11 | mmap 分配器、连接/QUIC 窗口上限、UDP 缓冲池、DNS 上游 fallback、QUIC 单流窗口 4MB |
 | 0.13.5 | 12-13 | UDP 多会话分片重组修复（并发流丢包/串包）、worker 线程默认降到 2（UDP 转发 CPU 约减半） |
+| 0.13.6 | 12-13 | 可用性加固：入站连接/流上限（mixed、direct、tproxy UDP 按 fd 预算自适应）、超长 UDP 报文不再卡住接收循环、DNS 应答校验（防投毒）、HTTP 头注入拦截、nofile 软上限提升 |
 
 早期里程碑（M1–M8）没有单独打 tag，编号与版本对照见 [docs/scope.md](docs/scope.md)。
 
@@ -57,8 +58,9 @@ tools/pack.sh                                   # → dist/CrashCore-linux-aarch
 
 | 测试 | 覆盖 | 项数 |
 |---|---|---|
-| `cargo test` | 配置合并/校验、路由、cmsg、DNS 报文、`.srs`、分片重组等单测 | 110 |
+| `cargo test` | 配置合并/校验、路由、cmsg、DNS 报文/应答校验、`.srs`、分片重组、连接限流等单测 | 115 |
 | `cargo test --test parser_fuzz` | 解析器随机输入不 panic | 2 |
+| `cargo test --test parser_mutation` | 合法样本变异后解析器不 panic（TLS/HTTP/DNS/QUIC） | 1 |
 | `cargo test --test quic_0rtt` | 会话恢复 + 0-RTT 数据 | 1 |
 | `tools/test-tproxy.sh` | TProxy TCP/UDP、`SO_MARK`、透明写回 | 9 |
 | `tools/test-dns.sh` | fakeip / hosts / 域名规则 / `.srs` / 缓存 / reverse_mapping / ipv4_only | 12 |
@@ -114,23 +116,26 @@ CLI、版本号、配置子集、日志格式与崩溃诊断见 [docs/kernel-int
 
 1. IPv4-only：不监听 IPv6、不返回 AAAA；`listen: "::"` 会直接校验失败，需要 `0.0.0.0`。
 2. UDP TProxy 不处理 IP 分片；单条 UDP 数据报上限 4096 字节（与 hysteria2 协议一致）。
-3. tproxy 连接上限：TCP 256 条、单客户端 96 条；UDP 流 4096 条，接收缓冲池 4MiB。
-4. 嗅探只实现 TCP 的 TLS SNI / HTTP Host 与 UDP 的 QUIC SNI（v1/v2/draft-29，跨多个 Initial 包
+3. 入站上限（按 fd 预算）：tproxy TCP 256（单客户端 96）、mixed TCP 192（96）、direct TCP 64（16）；
+   tproxy UDP 流上限按 `RLIMIT_NOFILE` 自适应（`(nofile-640)`，256~4096），接收缓冲池 4MiB；
+   启动时会把 nofile 软上限提到硬上限（≤65535）。超限的新连接直接丢弃（对端看到 RST）。
+4. 超过 4096 字节的 UDP 报文会被丢弃（不转发、不阻塞后续报文），计数每 1000 条记一次 debug。
+5. 嗅探只实现 TCP 的 TLS SNI / HTTP Host 与 UDP 的 QUIC SNI（v1/v2/draft-29，跨多个 Initial 包
    也能重组）；SSH/RDP/BitTorrent/STUN 等未实现，嗅探不到域名时按后续规则/`final` 处理。
-5. 服务端先说话的端口（25/465/587/143/993/110/995）跳过嗅探。
-6. 嗅探到域名后，若原始目标是 fake-ip 段内的地址（如内核重启后映射丢失、客户端仍缓存
+6. 服务端先说话的端口（25/465/587/143/993/110/995）跳过嗅探。
+7. 嗅探到域名后，若原始目标是 fake-ip 段内的地址（如内核重启后映射丢失、客户端仍缓存
    `28.0.0.x`），出站目标会覆盖为域名，避免把 fake IP 发给代理；真实 IP 目标不改写。
-7. `mixed` 的 HTTP 代理每条连接只处理一个请求（转发时带 `Connection: close`），不支持
+8. `mixed` 的 HTTP 代理每条连接只处理一个请求（转发时带 `Connection: close`），不支持
    keep-alive 多请求复用；SOCKS5 UDP ASSOCIATE 只接受与 TCP 控制连接同 IP 的客户端，
    不支持 FRAG 分片。
-8. hysteria2 单连接复用于所有 TCP/UDP 流，连接失效自动丢弃并重连一次；Brutal 速率取 auth 响应的
+9. hysteria2 单连接复用于所有 TCP/UDP 流，连接失效自动丢弃并重连一次；Brutal 速率取 auth 响应的
    服务端接收带宽（服务端要求自动探测时回退 Reno）；0-RTT 在服务端开启时生效，否则回落完整握手；
    salamander 混淆与端口跳跃不做。
-9. DNS 上游支持 `udp`/`tcp`/`tls`(DoT)/`https`(DoH)；服务器的 `detour`（经代理查询）不支持，
+10. DNS 上游支持 `udp`/`tcp`/`tls`(DoT)/`https`(DoH)；服务器的 `detour`（经代理查询）不支持，
    记 warning 后直连查询；fakeip 只有 IPv4 段（`inet6_range` 忽略）。
-10. 远程 `rule_set`（remote + url）不支持，需改用本地 `.srs`；`.srs` 只解析域名/IP/端口类条件，
+11. 远程 `rule_set`（remote + url）不支持，需改用本地 `.srs`；`.srs` 只解析域名/IP/端口类条件，
     AdGuard 规则项、逻辑规则、网卡地址项会报错。
-11. 出站代理协议只有 hysteria2，不支持 ss/vmess/trojan 等。
+12. 出站代理协议只有 hysteria2，不支持 ss/vmess/trojan 等。
 
 已知但暂不做的优化（UDP 批处理、连接上限行为、Brutal 时间基准等）见
 [docs/backlog.md](docs/backlog.md)。
