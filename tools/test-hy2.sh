@@ -2,7 +2,8 @@
 # CrashCore-Rs hysteria2 端到端测试（netns + 本地 sing-box 服务端，不依赖公网）。
 #
 # 覆盖：QUIC/TLS(ALPN h3)/h3 鉴权、TCP 流转发（小包 + 1MB 完整性）、
-#       UDP datagram（小包、1200/3000/4000 字节分片与重组、多流并发）。
+#       UDP datagram（小包、1200/3000/4000 字节分片与重组、多流并发）、
+#       远端不可达错误帧、断线重连（失效连接丢弃后重新握手）。
 #
 # 依赖：root、iptables(TPROXY)、python3、curl、openssl、sing-box 官方二进制。
 #   默认在 /tmp/sbpkg/sing-box-1.13.18-linux-amd64/sing-box 找，或设置：

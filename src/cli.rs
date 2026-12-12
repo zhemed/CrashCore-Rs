@@ -27,7 +27,7 @@ CrashCore-Rs (Rust kernel) — 兼容 sing-box 配置子集的内核
 支持的配置子集：
   入站  tproxy（TCP+UDP）/ direct（DNS 劫持口）/ mixed（HTTP + SOCKS5，支持认证）
   出站  hysteria2 / direct / block / selector
-  DNS   udp 上游 / hosts / fakeip + 本地 .srs 规则集（IPv4-only）
+  DNS   udp/tcp/DoT/DoH 上游 / hosts / fakeip / 本地 .srs 规则集（IPv4-only）
   路由  hijack-dns / sniff / route / reject + final
 ";
 

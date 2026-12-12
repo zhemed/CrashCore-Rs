@@ -1,10 +1,10 @@
 //! sing-box 兼容内核的 Rust 重写（子集）。
 //!
-//! 范围（见 docs/scope.md §1.5）：
-//! - 入站：tproxy（TCP+UDP，IPv4）、direct（DNS 劫持口）、mixed（SOCKS5）
+//! 范围（见 docs/scope.md）：
+//! - 入站：tproxy（TCP+UDP，IPv4）、direct（DNS 劫持口）、mixed（HTTP + SOCKS5）
 //! - 出站：hysteria2（全功能）、direct、block、selector
-//! - DNS：udp 上游 + fakeip + hosts + 域名规则 + 本地 .srs
-//! - 路由：hijack-dns + sniff + final
+//! - DNS：udp/tcp/DoT/DoH 上游 + fakeip + hosts + 域名规则 + 本地 .srs
+//! - 路由：hijack-dns + sniff（TLS / HTTP / QUIC）+ final
 
 pub mod allocator;
 pub mod cidr;

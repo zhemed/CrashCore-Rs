@@ -1,7 +1,7 @@
 #!/bin/sh
 # CrashCore-Rs 运行包打包脚本（不使用 CI）
 #
-# 产物：dist/CrashCore-linux-arm64-musl.tar.gz
+# 产物：dist/CrashCore-linux-aarch64-musl.tar.gz（目标三连架构名，如 aarch64）
 #   包内只有一个文件 `CrashCore`（管理器 core_unzip 按文件名含 crashcore/sing 识别）。
 set -eu
 
