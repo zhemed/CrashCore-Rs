@@ -1,7 +1,8 @@
 #!/bin/sh
 # CrashCore-Rs 运行包打包脚本（不使用 CI）
 #
-# 产物：dist/CrashCore-linux-aarch64-musl.tar.gz（目标三连架构名，如 aarch64）
+# 产物：dist/CrashCore-linux-<arch>-musl.tar.gz
+#   arch 用管理器（ShellCrash-Rs core_webget）认的名字：aarch64 → arm64、x86_64 → amd64。
 #   包内只有一个文件 `CrashCore`（管理器 core_unzip 按文件名含 crashcore/sing 识别）。
 set -eu
 
@@ -11,6 +12,10 @@ cd "$ROOT"
 TARGET=${TARGET:-aarch64-unknown-linux-musl}
 VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 ARCH=$(printf '%s' "$TARGET" | sed 's/-unknown-linux-musl//')
+case "$ARCH" in
+aarch64|arm64) ARCH=arm64 ;;
+x86_64|amd64) ARCH=amd64 ;;
+esac
 NAME="CrashCore-linux-${ARCH}-musl"
 
 if [ ! -f dist/crashcore ]; then

@@ -7,6 +7,8 @@
 > - 0.13.6：入站连接/流上限、超长 UDP 报文卡顿、DNS 应答校验、HTTP 头注入、nofile 软上限；
 > - 0.13.7：UDP 已建流内联发送、DNS 内部 ID 随机化、自环端口拒绝、mixed 握手超时、
 >   域名长度校验、Brutal ACK 率时间基准、DNS 查询并发上限。
+> - 管理器侧：ShellCrash-Rs 2.2.20 已同步内核 0.13.7，并在守护脚本里抬 `RLIMIT_NOFILE`
+>   （`ulimit -Hn/-Sn`）和把重启退避改为 3s/15s/300s。
 
 ## 1. UDP 数据面第二阶段：recvmmsg/sendmmsg 批处理
 
@@ -37,9 +39,3 @@ iKuai（Cortex-A53）的核间代价与 fd 上限不同，需要真机确认。
 4. 并发多流 UDP（如 8 条）看新流表 + 负缓存是否正常回收。
 
 **验证**：`tools/test-hy2.sh` 并发项 + 一次单流测速 + 大包注入 + 8 流并发。
-
-## 3. 管理器侧抬高 `ulimit -n`
-
-ShellCrash-Rs 的 `kernel-supervisor.sh` 拉起内核前没有 `ulimit -n`，内核继承的软上限常见是
-1024（0.13.6 已尽量把软上限提到硬上限并告警）。建议管理器显式 `ulimit -n 4096`，
-让 tproxy UDP 流表回到 3456。**位置**：ShellCrash-Rs 仓库，非本仓库。

@@ -43,7 +43,7 @@ sing-box 配置子集的 **Rust 重写内核**，替换 iKuai arm64 路由器上
 ```sh
 tools/build.sh                                  # 交叉编译到 iKuai（arm64-musl）→ dist/crashcore
 TARGET=x86_64-unknown-linux-gnu tools/build.sh  # x86_64 本机调试
-tools/pack.sh                                   # → dist/CrashCore-linux-aarch64-musl.tar.gz（内含 CrashCore）
+tools/pack.sh                                   # → dist/CrashCore-linux-arm64-musl.tar.gz（内含 CrashCore）
 ```
 
 仓库不使用 GitHub CI：构建、打包、发布都在本地完成，产物按需提交或上传。
@@ -99,7 +99,7 @@ tools/pack.sh                                   # → dist/CrashCore-linux-aarch
 | 线程 | 8 | 3 |
 | 监听 | TCP 7893（IPv4+IPv6）、DNS 1053、mixed 7890 | TProxy 7893（TCP+UDP，IPv4）、DNS 1053、mixed 7890 |
 
-当前 0.13.4 的 aarch64-musl 产物为 **5.1 MB**（本地构建，strip + LTO），比切换时的 3.5 MB 大，
+当前 0.13.7 的 aarch64-musl 产物为 **5.1 MB**（本地构建，strip + LTO），比切换时的 3.5 MB 大，
 主要是 0.12/0.13 增加的分配器、DNS 传输层与资源上限。
 
 回滚：切换前的管理器、Go 内核与配置备份在路由器 `/root/sc-rollback-backup/`
