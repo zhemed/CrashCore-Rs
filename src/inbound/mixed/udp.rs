@@ -158,6 +158,13 @@ async fn dispatch(
         }
     }
 
+    if router.is_self_port(destination.port()) {
+        log::debug(&format!(
+            "socks5 udp from {source}: reject self-loop to {destination}"
+        ));
+        return;
+    }
+
     let outbound = match router.decide(&meta) {
         RouteDecision::Route(outbound) => outbound,
         RouteDecision::Reject => {

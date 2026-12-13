@@ -7,6 +7,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -67,8 +68,38 @@ fn cached_writeback(
 
 type FlowKey = (SocketAddr, SocketAddr);
 
-struct FlowHandle {
-    sender: mpsc::Sender<Vec<u8>>,
+/// 流表项。
+///
+/// 建流（嗅探/路由/建会话）期间用 channel 缓冲，建好后收包循环**内联发送**，
+/// 不再为每个数据报付一次「入队 → 唤醒流任务」的代价。
+enum FlowEntry {
+    Pending {
+        sender: mpsc::Sender<Vec<u8>>,
+    },
+    Active {
+        session: Arc<UdpSession>,
+        last_used_ms: Arc<AtomicU64>,
+    },
+    /// 负缓存：被拒绝/被策略丢弃的目标，短时间内不再重建流（否则每包一个任务）。
+    /// 数量上限见 `REJECT_CACHE_MAX`，避免被扫描目标把流表塞满。
+    Rejected {
+        until_ms: u64,
+    },
+}
+
+type FlowTable = Arc<Mutex<HashMap<FlowKey, FlowEntry>>>;
+
+/// 负缓存条目上限：超过后不再缓存拒绝结果（只删流），保证活跃流有空间。
+const REJECT_CACHE_MAX: usize = 512;
+
+/// 单调毫秒时钟（流表时间戳用）。
+static FLOW_CLOCK: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+fn now_ms() -> u64 {
+    FLOW_CLOCK
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis() as u64
 }
 
 /// 启动 tproxy 入站，返回后台任务句柄。
@@ -163,14 +194,29 @@ async fn serve_tcp(router: Arc<Router>, tag: String, listener: tokio::net::TcpLi
     }
 }
 
+/// 收包循环对每个数据报的处置（避免在循环体里声明类型）。
+enum Step {
+    /// 已有会话：锁外内联发送。
+    Send(Arc<UdpSession>),
+    /// Pending 入队或命中负缓存，已处理完。
+    Handled,
+    /// 负缓存命中：丢弃。
+    Drop,
+    /// 新流。
+    New,
+}
+
 async fn serve_udp(router: Arc<Router>, tag: String, socket: OrigDstSocket, udp_timeout: Duration) {
-    let flows: Arc<Mutex<HashMap<FlowKey, FlowHandle>>> = Arc::new(Mutex::new(HashMap::new()));
+    let flows: FlowTable = Arc::new(Mutex::new(HashMap::new()));
     let writebacks: WritebackCache = Arc::new(Mutex::new(HashMap::new()));
     // 4MiB 上限的接收缓冲池：只用 recv 缓冲，投递前精确拷贝成 payload，
     // 缓冲立即归还，空闲时最多占 4MiB。
     let mut buffer_pool: Vec<Vec<u8>> = Vec::with_capacity(UDP_BUFFER_POOL_MAX);
     let udp_flow_limit = effective_udp_flow_limit();
     let mut truncated: u64 = 0;
+    let mut drops: u64 = 0;
+    spawn_flow_reaper(flows.clone(), udp_timeout);
+
     loop {
         let mut buffer = buffer_pool
             .pop()
@@ -204,20 +250,67 @@ async fn serve_udp(router: Arc<Router>, tag: String, socket: OrigDstSocket, udp_
         }
         let key: FlowKey = (source, original);
 
-        // 已有流：投递数据。
-        let existing = {
-            let flows = flows.lock().expect("udp flow table poisoned");
-            flows.get(&key).map(|handle| handle.sender.clone())
-        };
-        if let Some(sender) = existing {
-            if sender.try_send(payload).is_err() {
-                log::debug(&format!(
-                    "tproxy inbound[{tag}]: udp flow {} -> {} queue full, dropped",
-                    source, original
-                ));
+        // 快路径：已有流直接内联发送。
+        //
+        // - Active：锁外发（会话本身是共享的，不必占着流表锁做 syscall）；
+        // - Pending：**持锁**入队。建流任务在持锁状态下把 Pending 换成 Active，
+        //   持锁入队保证「要么包已经在 channel 里被排空，要么切换后看到 Active」，
+        //   不会出现"拿到旧 sender、切换后再发、channel 已关闭"的丢包窗口。
+        let mut payload = Some(payload);
+        let step = {
+            let mut guard = flows.lock().expect("udp flow table poisoned");
+            match guard.get_mut(&key) {
+                Some(FlowEntry::Active {
+                    session,
+                    last_used_ms,
+                }) => {
+                    last_used_ms.store(now_ms(), Ordering::Relaxed);
+                    Step::Send(session.clone())
+                }
+                Some(FlowEntry::Pending { sender, .. }) => {
+                    if let Some(payload) = payload.take() {
+                        if sender.try_send(payload).is_err() {
+                            drops = drops.saturating_add(1);
+                            if drops <= 3 || drops % 1000 == 0 {
+                                log::debug(&format!(
+                                    "tproxy inbound[{tag}]: udp flow queue full, dropped (count={drops})"
+                                ));
+                            }
+                        }
+                    }
+                    Step::Handled
+                }
+                Some(FlowEntry::Rejected { .. }) => Step::Drop,
+                None => Step::New,
             }
-            continue;
+        };
+        match step {
+            Step::Send(session) => {
+                let payload = payload.expect("active branch keeps payload");
+                match session.try_send(&payload) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        drops = drops.saturating_add(1);
+                        if drops <= 3 || drops % 1000 == 0 {
+                            log::debug(&format!(
+                                "tproxy inbound[{tag}]: udp send buffer full, dropped (count={drops})"
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        // 会话已失效（QUIC 断开/直连 socket 关闭）：删掉，下一包重建。
+                        log::debug(&format!(
+                            "tproxy inbound[{tag}]: udp flow {source} -> {original} send failed: {err}"
+                        ));
+                        remove_flow(&flows, &key);
+                    }
+                }
+                continue;
+            }
+            Step::Handled | Step::Drop => continue,
+            Step::New => {}
         }
+        let payload = payload.expect("new-flow branch keeps payload");
 
         // 新流：先做 fake-ip / reverse_mapping 反查，再判断是否需要 QUIC 嗅探。
         let mut meta = ConnMeta {
@@ -236,8 +329,8 @@ async fn serve_udp(router: Arc<Router>, tag: String, socket: OrigDstSocket, udp_
             .map(|(timeout, _sniffers)| timeout);
 
         {
-            let flows = flows.lock().expect("udp flow table poisoned");
-            if flows.len() >= udp_flow_limit {
+            let guard = flows.lock().expect("udp flow table poisoned");
+            if guard.len() >= udp_flow_limit {
                 log::debug(&format!(
                     "tproxy inbound[{tag}]: too many udp flows (>= {udp_flow_limit}), dropping {source} -> {original}"
                 ));
@@ -246,10 +339,10 @@ async fn serve_udp(router: Arc<Router>, tag: String, socket: OrigDstSocket, udp_
         }
         let (sender, receiver) = mpsc::channel(UDP_CHANNEL_SIZE);
         {
-            let mut flows = flows.lock().expect("udp flow table poisoned");
-            flows.insert(
+            let mut guard = flows.lock().expect("udp flow table poisoned");
+            guard.insert(
                 key,
-                FlowHandle {
+                FlowEntry::Pending {
                     sender: sender.clone(),
                 },
             );
@@ -265,10 +358,33 @@ async fn serve_udp(router: Arc<Router>, tag: String, socket: OrigDstSocket, udp_
             sniff_timeout,
             receiver,
             flows.clone(),
-            udp_timeout,
             writebacks.clone(),
         ));
     }
+}
+
+/// 周期回收空闲流与卡住的建流项（旧实现是每条流一个 Sleep，流一多定时器也多）。
+fn spawn_flow_reaper(flows: FlowTable, udp_timeout: Duration) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let idle_ms = udp_timeout.as_millis() as u64;
+        loop {
+            tick.tick().await;
+            let now = now_ms();
+            if let Ok(mut guard) = flows.lock() {
+                guard.retain(|_, entry| match entry {
+                    FlowEntry::Active { last_used_ms, .. } => {
+                        now.saturating_sub(last_used_ms.load(Ordering::Relaxed)) < idle_ms
+                    }
+                    // Pending 由建流任务自己收尾（内部都有超时），这里不碰它：
+                    // 否则可能和随后插入的 Active 抢同一个 key。
+                    FlowEntry::Pending { .. } => true,
+                    FlowEntry::Rejected { until_ms } => *until_ms > now,
+                });
+            }
+        }
+    });
 }
 
 /// 新 UDP 流入口：可选先做 QUIC SNI 嗅探（最多等到 sniff 超时或收满若干包），
@@ -281,8 +397,7 @@ async fn run_udp_flow_entry(
     mut meta: ConnMeta,
     sniff_timeout: Option<Duration>,
     mut receiver: mpsc::Receiver<Vec<u8>>,
-    flows: Arc<Mutex<HashMap<FlowKey, FlowHandle>>>,
-    udp_timeout: Duration,
+    flows: FlowTable,
     writebacks: WritebackCache,
 ) {
     let mut pending: Vec<Vec<u8>> = Vec::new();
@@ -300,18 +415,7 @@ async fn run_udp_flow_entry(
         remove_flow(&flows, &key);
         return;
     }
-    start_udp_flow(
-        router,
-        tag,
-        key,
-        meta,
-        pending,
-        receiver,
-        flows,
-        udp_timeout,
-        writebacks,
-    )
-    .await;
+    start_udp_flow(router, tag, key, meta, pending, receiver, flows, writebacks).await;
 }
 
 /// 用 QUIC 嗅探器消化缓存的数据报；解析出 SNI 或确认非 QUIC 后返回。
@@ -401,17 +505,17 @@ fn apply_quic_sniff(router: &Router, meta: &mut ConnMeta, outcome: QuicOutcome) 
     }
 }
 
-/// 按路由决策创建 UDP 会话并转发缓存的数据报。
+/// 按路由决策创建 UDP 会话；成功后把流表项从 Pending 换成 Active，
+/// 之后的数据报由收包循环内联发送。
 #[allow(clippy::too_many_arguments)]
 async fn start_udp_flow(
     router: Arc<Router>,
     tag: String,
     key: FlowKey,
     meta: ConnMeta,
-    pending: Vec<Vec<u8>>,
-    receiver: mpsc::Receiver<Vec<u8>>,
-    flows: Arc<Mutex<HashMap<FlowKey, FlowHandle>>>,
-    udp_timeout: Duration,
+    mut pending: Vec<Vec<u8>>,
+    mut receiver: mpsc::Receiver<Vec<u8>>,
+    flows: FlowTable,
     writebacks: WritebackCache,
 ) {
     let (source, original) = key;
@@ -419,31 +523,37 @@ async fn start_udp_flow(
         RouteDecision::HijackDns => {
             let payload = pending.into_iter().next().unwrap_or_default();
             remove_flow(&flows, &key);
-            let router = router.clone();
+            // 直接在本流任务里查询：每个新流本来就有一条任务，再 spawn 只会多一次
+            // 调度；并发量由 UDP 流表上限自然约束。
             let ctx = meta.dns_context();
-            tokio::spawn(async move {
-                let writer = match cached_writeback(&writebacks, original, source) {
-                    Ok(writer) => writer,
-                    Err(err) => {
-                        log::debug(&format!(
-                            "tproxy udp: create writeback socket for {original} failed: {err}"
-                        ));
-                        return;
-                    }
-                };
-                let response = router.dns().handle_query(&payload, &ctx).await;
-                if !response.is_empty() {
-                    let _ = writer.write_back(&response).await;
+            let writer = match cached_writeback(&writebacks, original, source) {
+                Ok(writer) => writer,
+                Err(err) => {
+                    log::debug(&format!(
+                        "tproxy udp: create writeback socket for {original} failed: {err}"
+                    ));
+                    return;
                 }
-            });
+            };
+            let response = router.dns().handle_query(&payload, &ctx).await;
+            if !response.is_empty() {
+                let _ = writer.write_back(&response).await;
+            }
         }
         RouteDecision::Reject => {
             log::debug(&format!(
                 "tproxy inbound[{tag}]: rejected udp flow {source} -> {original}"
             ));
-            remove_flow(&flows, &key);
+            reject_flow(&flows, &key);
         }
         RouteDecision::Route(outbound) => {
+            if router.is_self_port(meta.destination.port()) {
+                log::debug(&format!(
+                    "tproxy inbound[{tag}]: reject self-loop udp flow {source} -> {original}"
+                ));
+                reject_flow(&flows, &key);
+                return;
+            }
             let writer = match cached_writeback(&writebacks, original, source) {
                 Ok(writer) => writer,
                 Err(err) => {
@@ -465,7 +575,7 @@ async fn start_udp_flow(
                         "tproxy inbound[{tag}]: udp flow {source} -> {original} dropped by outbound[{}]",
                         outbound.tag()
                     ));
-                    remove_flow(&flows, &key);
+                    reject_flow(&flows, &key);
                     return;
                 }
                 Err(err) => {
@@ -477,62 +587,56 @@ async fn start_udp_flow(
                     return;
                 }
             };
-            tokio::spawn(run_udp_flow(
-                session,
-                pending,
-                receiver,
-                flows,
-                key,
-                udp_timeout,
-            ));
-        }
-    }
-}
+            let session = Arc::new(session);
 
-/// 每条 UDP 流的发送任务：先发嗅探期间缓存的数据报，之后无数据超过 `udp_timeout` 回收。
-async fn run_udp_flow(
-    session: UdpSession,
-    initial: Vec<Vec<u8>>,
-    mut receiver: mpsc::Receiver<Vec<u8>>,
-    flows: Arc<Mutex<HashMap<FlowKey, FlowHandle>>>,
-    key: FlowKey,
-    udp_timeout: Duration,
-) {
-    for payload in initial {
-        if let Err(err) = session.send(&payload).await {
-            log::debug(&format!(
-                "tproxy udp flow {} -> {} send failed: {err}",
-                key.0, key.1
-            ));
-            remove_flow(&flows, &key);
-            return;
-        }
-    }
-    // 一条流只注册一个 Sleep，收到数据时 reset，避免每包都新建 timer。
-    let deadline = tokio::time::sleep(udp_timeout);
-    tokio::pin!(deadline);
-    loop {
-        tokio::select! {
-            _ = &mut deadline => break,
-            message = receiver.recv() => {
-                let Some(payload) = message else {
-                    break;
-                };
-                if let Err(err) = session.send(&payload).await {
-                    log::debug(&format!(
-                        "tproxy udp flow {} -> {} send failed: {err}",
-                        key.0, key.1
-                    ));
-                    break;
+            // 先补发嗅探期间缓存的数据报（保持顺序），然后在同一把锁里把 Pending
+            // 换成 Active：期间到达的数据报要么在 channel 里被排空，要么在切换后
+            // 走内联发送，不会丢也不会乱序。
+            for payload in pending.drain(..) {
+                let _ = session.try_send(&payload);
+            }
+            loop {
+                let mut guard = flows.lock().expect("udp flow table poisoned");
+                let mut drained: Vec<Vec<u8>> = Vec::new();
+                while let Ok(payload) = receiver.try_recv() {
+                    drained.push(payload);
                 }
-                deadline.as_mut().reset(tokio::time::Instant::now() + udp_timeout);
+                if drained.is_empty() {
+                    guard.insert(
+                        key,
+                        FlowEntry::Active {
+                            session,
+                            last_used_ms: Arc::new(AtomicU64::new(now_ms())),
+                        },
+                    );
+                    return;
+                }
+                drop(guard);
+                for payload in drained {
+                    let _ = session.try_send(&payload);
+                }
             }
         }
     }
-    remove_flow(&flows, &key);
 }
 
-fn remove_flow(flows: &Arc<Mutex<HashMap<FlowKey, FlowHandle>>>, key: &FlowKey) {
+/// 负缓存 5 秒：被策略拒绝的目标不重建流，避免每包一个任务。
+fn reject_flow(flows: &FlowTable, key: &FlowKey) {
+    if let Ok(mut flows) = flows.lock() {
+        if flows.len() >= REJECT_CACHE_MAX {
+            flows.remove(key);
+            return;
+        }
+        flows.insert(
+            *key,
+            FlowEntry::Rejected {
+                until_ms: now_ms().saturating_add(5_000),
+            },
+        );
+    }
+}
+
+fn remove_flow(flows: &FlowTable, key: &FlowKey) {
     if let Ok(mut flows) = flows.lock() {
         flows.remove(key);
     }

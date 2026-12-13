@@ -21,6 +21,8 @@ use crate::router::{ConnMeta, Network, RouteDecision, Router};
 /// direct（DNS 劫持口）并发上限：DNS over TCP 并发一般个位数，留 64 足够。
 const MAX_CONNECTIONS: usize = 64;
 const MAX_CONNECTIONS_PER_CLIENT: usize = 16;
+/// 同时进行中的 DNS 查询上限：每个 UDP 查询会 spawn 一个任务，洪泛时不能无限长。
+const MAX_INFLIGHT_DNS: usize = 256;
 
 pub fn start(
     router: Arc<Router>,
@@ -135,6 +137,8 @@ async fn serve_udp(
     listen: SocketAddr,
 ) {
     let mut buffer = vec![0u8; 65535];
+    let inflight = Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_DNS));
+    let mut dropped: u64 = 0;
     loop {
         let (n, peer) = match socket.recv_from(&mut buffer).await {
             Ok(packet) => packet,
@@ -156,10 +160,24 @@ async fn serve_udp(
         };
         match router.decide(&meta) {
             RouteDecision::HijackDns => {
+                let permit = match inflight.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        // 查询打满上限：DNS 本身允许丢包，客户端会重试。
+                        dropped = dropped.saturating_add(1);
+                        if dropped <= 3 || dropped % 1000 == 0 {
+                            log::debug(&format!(
+                                "direct inbound[{tag}]: too many in-flight dns queries (>= {MAX_INFLIGHT_DNS}), dropping query from {peer} (count={dropped})"
+                            ));
+                        }
+                        continue;
+                    }
+                };
                 let router = router.clone();
                 let socket = socket.clone();
                 let ctx = meta.dns_context();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let response = router.dns().handle_query(&payload, &ctx).await;
                     if !response.is_empty() {
                         if let Err(err) = socket.send_to(&response, peer).await {

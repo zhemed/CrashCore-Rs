@@ -33,6 +33,13 @@ pub async fn handle_tcp(router: Arc<Router>, mut meta: ConnMeta, mut stream: Tcp
             // 直接 drop，RST 由内核发出。
         }
         RouteDecision::Route(outbound) => {
+            if router.is_self_port(meta.destination.port()) {
+                log::debug(&format!(
+                    "reject self-loop: {} -> {} hits inbound port",
+                    meta.source, meta.destination
+                ));
+                return;
+            }
             // 陈旧 fake-ip 兜底（与 UDP/QUIC 嗅探对称）：DNS 映射丢失但客户端仍缓存
             // 28.0.0.x 时，用 TCP 嗅探出的域名覆盖目标，避免把 fake IP 发给代理。
             if let Endpoint::Ip(address) = meta.destination.clone() {

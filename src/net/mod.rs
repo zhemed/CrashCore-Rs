@@ -193,6 +193,10 @@ pub async fn dial_udp(addr: SocketAddr, mark: u32) -> Result<tokio::net::UdpSock
     udp.connect(addr)
         .await
         .with_context(|| format!("connect udp {addr}"))?;
+    // 让 tokio 的 readiness 先落到"可写"：新注册的 socket 状态是 unknown，
+    // 此时 `try_send` 会返回 WouldBlock 而不是真的发出去（tproxy 的 UDP 快路径
+    // 用 try_send，首包会因此被误丢）。
+    let _ = tokio::time::timeout(std::time::Duration::from_millis(100), udp.writable()).await;
     Ok(udp)
 }
 

@@ -34,18 +34,34 @@ pub async fn handle(
     peer: SocketAddr,
     users: Vec<config::InboundUser>,
 ) -> Result<()> {
-    authenticate(&mut stream, &users).await?;
-
-    // --- 请求 ---
-    let mut request = [0u8; 4];
-    stream.read_exact(&mut request).await?;
-    if request[0] != SOCKS_VERSION {
-        bail!("unsupported socks version {}", request[0]);
-    }
-    match request[1] {
-        CMD_CONNECT => handle_connect(router, tag, stream, peer, request[3]).await,
-        CMD_UDP_ASSOCIATE => super::udp::associate(router, tag, stream, peer).await,
-        other => {
+    // 握手阶段（协商/认证/请求头/目标地址）统一限时；建立后的中继不受影响。
+    let handshake = tokio::time::timeout(super::HANDSHAKE_TIMEOUT, async {
+        authenticate(&mut stream, &users).await?;
+        let mut request = [0u8; 4];
+        stream.read_exact(&mut request).await?;
+        if request[0] != SOCKS_VERSION {
+            bail!("unsupported socks version {}", request[0]);
+        }
+        match request[1] {
+            CMD_CONNECT => {
+                let destination = read_destination(&mut stream, request[3]).await?;
+                Ok(Handshake::Connect(destination))
+            }
+            CMD_UDP_ASSOCIATE => Ok(Handshake::UdpAssociate),
+            other => Ok(Handshake::Unsupported(other)),
+        }
+    })
+    .await;
+    let handshake = match handshake {
+        Ok(result) => result?,
+        Err(_) => bail!("socks5 handshake timeout"),
+    };
+    match handshake {
+        Handshake::Connect(destination) => {
+            handle_connect(router, tag, stream, peer, destination).await
+        }
+        Handshake::UdpAssociate => super::udp::associate(router, tag, stream, peer).await,
+        Handshake::Unsupported(other) => {
             write_reply(
                 &mut stream,
                 REPLY_CMD_NOT_SUPPORTED,
@@ -53,6 +69,56 @@ pub async fn handle(
             )
             .await?;
             bail!("unsupported socks command {other}");
+        }
+    }
+}
+
+enum Handshake {
+    Connect(Endpoint),
+    UdpAssociate,
+    Unsupported(u8),
+}
+
+/// 读 SOCKS5 请求里的目标地址（ATYP + ADDR + PORT）。
+async fn read_destination(stream: &mut TcpStream, address_type: u8) -> Result<Endpoint> {
+    match address_type {
+        0x01 => {
+            let mut address = [0u8; 4];
+            stream.read_exact(&mut address).await?;
+            let port = read_port(stream).await?;
+            Ok(Endpoint::Ip(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::from(address)),
+                port,
+            )))
+        }
+        0x04 => {
+            let mut address = [0u8; 16];
+            stream.read_exact(&mut address).await?;
+            let port = read_port(stream).await?;
+            Ok(Endpoint::Ip(SocketAddr::new(
+                IpAddr::V6(Ipv6Addr::from(address)),
+                port,
+            )))
+        }
+        0x03 => {
+            let mut length = [0u8; 1];
+            stream.read_exact(&mut length).await?;
+            let mut host = vec![0u8; length[0] as usize];
+            stream.read_exact(&mut host).await?;
+            let port = read_port(stream).await?;
+            Ok(Endpoint::Domain(
+                String::from_utf8_lossy(&host).to_string(),
+                port,
+            ))
+        }
+        other => {
+            write_reply(
+                stream,
+                REPLY_ADDR_NOT_SUPPORTED,
+                SocketAddr::from(([0, 0, 0, 0], 0)),
+            )
+            .await?;
+            bail!("unsupported socks address type {other}");
         }
     }
 }
@@ -114,40 +180,8 @@ async fn handle_connect(
     tag: String,
     mut stream: TcpStream,
     peer: SocketAddr,
-    address_type: u8,
+    destination: Endpoint,
 ) -> Result<()> {
-    let destination = match address_type {
-        0x01 => {
-            let mut address = [0u8; 4];
-            stream.read_exact(&mut address).await?;
-            let port = read_port(&mut stream).await?;
-            Endpoint::Ip(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(address)), port))
-        }
-        0x04 => {
-            let mut address = [0u8; 16];
-            stream.read_exact(&mut address).await?;
-            let port = read_port(&mut stream).await?;
-            Endpoint::Ip(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(address)), port))
-        }
-        0x03 => {
-            let mut length = [0u8; 1];
-            stream.read_exact(&mut length).await?;
-            let mut host = vec![0u8; length[0] as usize];
-            stream.read_exact(&mut host).await?;
-            let port = read_port(&mut stream).await?;
-            Endpoint::Domain(String::from_utf8_lossy(&host).to_string(), port)
-        }
-        other => {
-            write_reply(
-                &mut stream,
-                REPLY_ADDR_NOT_SUPPORTED,
-                SocketAddr::from(([0, 0, 0, 0], 0)),
-            )
-            .await?;
-            bail!("unsupported socks address type {other}");
-        }
-    };
-
     let mut meta = ConnMeta {
         inbound: tag.clone(),
         inbound_type: "mixed".to_string(),
@@ -160,6 +194,15 @@ async fn handle_connect(
     };
     router.translate_destination(&mut meta);
     let destination = meta.destination.clone();
+    if router.is_self_port(destination.port()) {
+        write_reply(
+            &mut stream,
+            REPLY_NOT_ALLOWED,
+            SocketAddr::from(([0, 0, 0, 0], 0)),
+        )
+        .await?;
+        bail!("destination {destination} is a local inbound port (self-loop)");
+    }
     let outbound = match router.decide(&meta) {
         RouteDecision::Route(outbound) => outbound,
         RouteDecision::Reject => {

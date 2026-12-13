@@ -60,6 +60,9 @@ impl Name {
         let mut out = Vec::with_capacity(32);
         for label in &self.labels {
             let bytes = label.as_bytes();
+            // 长度超过 255 的标签会被 `as u8` 截断成畸形报文；调用方应先用
+            // `valid_domain` 校验（这里只是最后一道防线）。
+            debug_assert!(bytes.len() <= 63, "dns label too long: {}", bytes.len());
             out.push(bytes.len() as u8);
             out.extend_from_slice(bytes);
         }
@@ -494,6 +497,20 @@ pub fn extract_addresses(payload: &[u8]) -> Vec<(IpAddr, String)> {
 }
 
 /// 把域名转成查询报文（内核内部解析域名用）。
+/// 域名能否编码成合法 DNS 查询：标签 1~63 字节、总长 ≤ 253、无空标签。
+///
+/// 域名可能来自 HTTP Host / SOCKS5 目标（客户端可控），不校验就会把 >255 字节的
+/// 标签截断成畸形查询发给上游。
+pub fn valid_domain(domain: &str) -> bool {
+    let domain = domain.trim_end_matches('.');
+    if domain.is_empty() || domain.len() > 253 {
+        return false;
+    }
+    domain
+        .split('.')
+        .all(|label| !label.is_empty() && label.len() <= 63 && !label.contains(char::is_whitespace))
+}
+
 pub fn build_query(id: u16, domain: &str, qtype: u16) -> Vec<u8> {
     let labels: Vec<String> = domain
         .trim_end_matches('.')
@@ -539,6 +556,23 @@ mod tests {
         out.extend_from_slice(&qtype.to_be_bytes());
         out.extend_from_slice(&qclass.to_be_bytes());
         out
+    }
+
+    #[test]
+    fn domain_validation_rejects_bad_names() {
+        assert!(valid_domain("www.example.com"));
+        assert!(valid_domain("a.b.c."));
+        assert!(valid_domain("xn--fiqs8s.cn"));
+        assert!(!valid_domain(""));
+        assert!(!valid_domain("."));
+        assert!(!valid_domain("a..b"));
+        assert!(!valid_domain("a b.com"));
+        // 单个标签超过 63 字节
+        assert!(!valid_domain(&format!("{}.com", "a".repeat(64))));
+        // 总长超过 253 字节
+        let long = vec!["a".repeat(63); 4].join(".");
+        assert!(long.len() > 253);
+        assert!(!valid_domain(&long));
     }
 
     #[test]

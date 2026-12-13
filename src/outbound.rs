@@ -206,6 +206,17 @@ impl UdpSession {
             UdpSession::Hysteria2(session) => session.send(payload).await,
         }
     }
+
+    /// 非阻塞发送：给 tproxy 的收包循环内联调用，避免每包一次任务唤醒。
+    ///
+    /// - direct 用 `try_send`：发送缓冲满时直接丢弃（UDP 语义，交给上层重传）；
+    /// - hysteria2 的 `send_datagram` 本身就是同步的。
+    pub fn try_send(&self, payload: &[u8]) -> io::Result<()> {
+        match self {
+            UdpSession::Direct { socket, .. } => socket.try_send(payload).map(|_| ()),
+            UdpSession::Hysteria2(session) => session.send_now(payload),
+        }
+    }
 }
 
 /// 出站实例。`selector` 在启动阶段就被展开成真正的出站，因此这里没有 selector 变体。

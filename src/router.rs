@@ -323,6 +323,9 @@ pub struct Router {
     dns: Arc<DnsService>,
     rule_sets: Arc<RuleSetStore>,
     default_resolver: Option<String>,
+    /// 本进程所有入站的监听端口：目标是这些端口时要拒绝，否则会形成自环
+    /// （客户端代理到路由器自己的代理端口 → 再被本进程接住 → 再代理……）。
+    inbound_ports: Vec<u16>,
 }
 
 impl Router {
@@ -446,6 +449,12 @@ impl Router {
         } else {
             Some(config.route.default_domain_resolver.clone())
         };
+        let inbound_ports = config
+            .inbounds
+            .iter()
+            .filter(|inbound| inbound.listen_port != 0)
+            .map(|inbound| inbound.listen_port)
+            .collect();
         Ok(Self {
             rules,
             outbounds,
@@ -453,6 +462,7 @@ impl Router {
             dns,
             rule_sets,
             default_resolver,
+            inbound_ports,
         })
     }
 
@@ -577,6 +587,16 @@ impl Router {
     /// 地址是否属于 fake-ip 段（用于陈旧 fake-ip 的兜底覆盖判断）。
     pub fn is_fakeip_address(&self, address: std::net::IpAddr) -> bool {
         self.dns.is_fakeip_address(address)
+    }
+
+    /// 目标端口是不是本进程某个入站的监听端口。
+    ///
+    /// 命中时拒绝转发（fail closed）：允许转发会让流量绕回自己，形成自环
+    /// （最多被连接上限挡住，但会白占连接/CPU，局域网扫描即可触发）。
+    /// 代价是无法通过代理访问"远端主机恰好也用 7890/7893/1053 端口"的服务，
+    /// 这在本项目的部署场景里可以接受。
+    pub fn is_self_port(&self, port: u16) -> bool {
+        self.inbound_ports.contains(&port)
     }
 
     /// TCP 连接的路由：在匹配过程中执行 `sniff` 动作。
@@ -719,6 +739,15 @@ mod tests {
             sniffed_domain: None,
             sniffed_protocol: None,
         }
+    }
+
+    #[test]
+    fn inbound_ports_are_rejected_as_self_loops() {
+        let router = router(base_config());
+        assert!(router.is_self_port(7893), "tproxy 监听端口应被判为自环");
+        assert!(router.is_self_port(1053), "direct 监听端口应被判为自环");
+        assert!(!router.is_self_port(8080));
+        assert!(!router.is_self_port(443));
     }
 
     #[test]

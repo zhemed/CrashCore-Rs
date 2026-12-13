@@ -24,6 +24,10 @@ use crate::outbound::Endpoint;
 use crate::router::Router;
 
 const SOCKS_VERSION: u8 = 0x05;
+/// 握手阶段（等首字节/SOCKS5 协商/HTTP 请求头）的最长等待时间。
+/// 只约束握手，不影响建立后的长连接（CONNECT 隧道空闲也合法）。
+pub(crate) const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// mixed 入站并发上限：按 fd 预算分配（tproxy 256 + direct 64 + 这里的 192）。
 const MAX_CONNECTIONS: usize = 192;
 const MAX_CONNECTIONS_PER_CLIENT: usize = 96;
@@ -98,7 +102,10 @@ async fn handle_connection(
 ) -> Result<()> {
     // 用 peek 分流，不消费首字节：0x05 = SOCKS5，否则按 HTTP（方法首字母）处理。
     let mut first = [0u8; 1];
-    let read = stream.peek(&mut first).await?;
+    let read = match tokio::time::timeout(HANDSHAKE_TIMEOUT, stream.peek(&mut first)).await {
+        Ok(result) => result?,
+        Err(_) => return Ok(()), // 握手超时：静默断开，避免半开连接占着名额
+    };
     if read == 0 {
         return Ok(());
     }

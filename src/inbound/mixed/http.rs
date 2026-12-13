@@ -43,14 +43,16 @@ pub async fn handle(
     peer: SocketAddr,
     users: Vec<config::InboundUser>,
 ) -> Result<()> {
-    let request = match read_request(&mut stream).await {
-        Ok(request) => request,
-        Err(ReadError::Io(err)) => return Err(err.into()),
-        Err(ReadError::Malformed) => {
-            let _ = write_error(&mut stream, 400, "Bad Request", &[]).await;
-            return Ok(());
-        }
-    };
+    let request =
+        match tokio::time::timeout(super::HANDSHAKE_TIMEOUT, read_request(&mut stream)).await {
+            Ok(Ok(request)) => request,
+            Ok(Err(ReadError::Io(err))) => return Err(err.into()),
+            Ok(Err(ReadError::Malformed)) => {
+                let _ = write_error(&mut stream, 400, "Bad Request", &[]).await;
+                return Ok(());
+            }
+            Err(_) => return Ok(()), // 请求头迟迟不到：断开（10s 足够任何真实客户端）
+        };
 
     if !users.is_empty() && !authorized(&users, &request.headers) {
         let extra = [("Proxy-Authenticate", "Basic realm=\"sing-box\"")];
@@ -177,6 +179,12 @@ fn prepare(
     };
     router.translate_destination(&mut meta);
     let destination = meta.destination.clone();
+    if router.is_self_port(destination.port()) {
+        log::debug(&format!(
+            "http proxy from {peer}: reject self-loop to {destination}"
+        ));
+        return None;
+    }
     match router.decide(&meta) {
         RouteDecision::Route(outbound) => Some((outbound, destination)),
         RouteDecision::Reject => {

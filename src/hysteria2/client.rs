@@ -787,7 +787,9 @@ impl Hysteria2UdpSession {
         out
     }
 
-    pub async fn send(&self, payload: &[u8]) -> std::io::Result<()> {
+    /// 同步发送：quinn 的 `send_datagram` 本身不等待 IO，收包循环里内联调用即可，
+    /// 不必为每包付一次任务唤醒（`send` 保留给需要 async 签名的调用方）。
+    pub fn send_now(&self, payload: &[u8]) -> std::io::Result<()> {
         if payload.len() > packet::MAX_DATAGRAM_DATA {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -814,6 +816,10 @@ impl Hysteria2UdpSession {
                 .map_err(std::io::Error::other)?;
         }
         Ok(())
+    }
+
+    pub async fn send(&self, payload: &[u8]) -> std::io::Result<()> {
+        self.send_now(payload)
     }
 }
 

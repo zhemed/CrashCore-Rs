@@ -88,6 +88,8 @@ pub struct BrutalController {
     mtu: u16,
     /// 控制器创建时间（用于把 Instant 换算成秒）。
     start: Instant,
+    /// 最近一次事件的时刻（`on_mtu_update` 没有 now 参数，用它近似）。
+    last_event: Instant,
     ack_slots: [AckSlot; ACK_RATE_WINDOW_SECS as usize],
     /// Reno fallback 的慢启动阈值。
     reno_ssthresh: u64,
@@ -102,6 +104,7 @@ impl BrutalController {
             window: u64::from(mtu) * MIN_WINDOW_MTU_FACTOR,
             mtu,
             start: now,
+            last_event: now,
             ack_slots: [AckSlot {
                 timestamp: u64::MAX,
                 acked: 0,
@@ -109,7 +112,7 @@ impl BrutalController {
             }; ACK_RATE_WINDOW_SECS as usize],
             reno_ssthresh: RENO_INITIAL_SSTHRESH,
         };
-        controller.recompute_window();
+        controller.recompute_window(now);
         controller
     }
 
@@ -135,8 +138,8 @@ impl BrutalController {
     }
 
     /// 最近 5 秒的 ACK 率（ACK 字节 / (ACK + 丢包字节)），下限 0.8。
-    fn ack_rate(&self) -> f64 {
-        let now = self.now_secs(self.start + self.srtt);
+    fn ack_rate(&self, now: Instant) -> f64 {
+        let now = self.now_secs(now);
         let min_timestamp = now.saturating_sub(ACK_RATE_WINDOW_SECS);
         let mut acked = 0u64;
         let mut lost = 0u64;
@@ -155,14 +158,14 @@ impl BrutalController {
     }
 
     /// 按当前模式重新计算窗口。
-    fn recompute_window(&mut self) {
+    fn recompute_window(&mut self, now: Instant) {
         let rate = self.config.rate();
         if rate == 0 {
             // Reno fallback：窗口由 on_ack / on_congestion_event 维护。
             self.window = self.window.clamp(self.min_window(), MAX_WINDOW);
             return;
         }
-        let ack_rate = self.ack_rate();
+        let ack_rate = self.ack_rate(now);
         // 对齐 sing-quic：cwnd = 2 × rate × srtt / ackRate（quinn 的 pacing 由窗口推导，
         // 实测 1× 窗口只能达到目标速率的约一半，2× 与 Go 版 Brutal 的 cwnd 公式一致）。
         let window = 2.0 * (rate as f64) * self.srtt.as_secs_f64() / ack_rate;
@@ -171,23 +174,25 @@ impl BrutalController {
 
     /// 处理一次 ACK（供 trait 与单测共用）。
     fn handle_ack(&mut self, now: Instant, bytes: u64, srtt: Duration) {
+        self.last_event = now;
         self.srtt = srtt;
         self.record(now, bytes, 0);
         if self.config.rate() == 0 {
             self.reno_on_ack(bytes);
         } else {
-            self.recompute_window();
+            self.recompute_window(now);
         }
     }
 
     /// 处理一次丢包事件。
     fn handle_loss(&mut self, now: Instant, lost_bytes: u64) {
+        self.last_event = now;
         self.record(now, 0, lost_bytes);
         if self.config.rate() == 0 {
             self.reno_ssthresh = (self.window / 2).max(self.min_window());
             self.window = (self.window / 2).max(self.min_window());
         } else {
-            self.recompute_window();
+            self.recompute_window(now);
         }
     }
 
@@ -240,7 +245,8 @@ impl Controller for BrutalController {
 
     fn on_mtu_update(&mut self, new_mtu: u16) {
         self.mtu = new_mtu.max(1200);
-        self.recompute_window();
+        let now = self.last_event;
+        self.recompute_window(now);
     }
 
     fn window(&self) -> u64 {
@@ -263,6 +269,7 @@ impl Controller for BrutalController {
             window: self.window,
             mtu: self.mtu,
             start: self.start,
+            last_event: self.last_event,
             ack_slots: self.ack_slots,
             reno_ssthresh: self.reno_ssthresh,
         })
@@ -349,9 +356,9 @@ mod tests {
             let now = start + Duration::from_secs(second);
             controller.record(now, 30_000, 30_000);
         }
-        let ack_rate = controller.ack_rate();
+        let ack_rate = controller.ack_rate(start + Duration::from_secs(5));
         assert!((ack_rate - MIN_ACK_RATE).abs() < f64::EPSILON);
-        controller.recompute_window();
+        controller.recompute_window(start + Duration::from_secs(5));
         let window = controller.window();
         let base = 2.0 * 1_000_000_f64 * controller.srtt.as_secs_f64();
         assert!((window as f64) > base, "丢包后窗口应按 ackRate 放大");

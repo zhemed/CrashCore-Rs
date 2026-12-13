@@ -986,6 +986,12 @@ impl DnsService {
 
     /// 解析域名到真实 IP（出站建连用）。只使用普通 UDP 上游，跳过 fakeip/hosts。
     pub async fn resolve(&self, domain: &str, server_tag: Option<&str>) -> Result<Vec<IpAddr>> {
+        if !wire::valid_domain(domain) {
+            bail!(
+                "invalid domain name for dns resolution (len={})",
+                domain.len()
+            );
+        }
         let preferred = server_tag
             .map(str::to_string)
             .or_else(|| self.resolver_server.clone())

@@ -12,7 +12,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
@@ -48,13 +48,47 @@ pub fn is_truncated(response: &[u8]) -> bool {
     response.get(2).is_some_and(|flags| flags & 0x02 != 0)
 }
 
+/// 用 xorshift64 推进状态，返回推进前的低 16 位（用作 query ID）。
+fn next_xorshift_u16(state: &AtomicU64) -> u16 {
+    let mut current = state.load(Ordering::Relaxed);
+    loop {
+        let mut next = current;
+        next ^= next << 13;
+        next ^= next >> 7;
+        next ^= next << 17;
+        match state.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return (current & 0xFFFF) as u16,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+/// 构造 xorshift 状态：地址/mark/pid/启动时刻混合，保证每次进程启动都不同且非零。
+fn id_seed(address: SocketAddr, mark: u32) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    address.hash(&mut hasher);
+    mark.hash(&mut hasher);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let seed = hasher.finish() ^ now ^ ((std::process::id() as u64) << 32);
+    if seed == 0 {
+        0x9E37_79B9_7F4A_7C15
+    } else {
+        seed
+    }
+}
+
 struct UdpTransport {
     address: SocketAddr,
     mark: u32,
     socket: Arc<UdpSocket>,
     pending: tokio::sync::Mutex<Pending>,
-    /// 下一条要尝试的本地 query ID（u16 空间内递增）。
-    next_id: AtomicU32,
+    /// xorshift 状态：本地 query ID 从这里派生（随机而非递增，降低被猜中的概率；
+    /// 猜中 ID 是 DNS 缓存投毒的前提之一，另一半防护是 dns/mod.rs 里的应答校验）。
+    id_state: AtomicU64,
     /// 当前接收缓冲大小（EDNS0 协商/自适应）。
     udp_size: AtomicU32,
     alive: AtomicBool,
@@ -73,7 +107,7 @@ impl UdpTransport {
             mark,
             socket: socket.clone(),
             pending: tokio::sync::Mutex::new(HashMap::new()),
-            next_id: AtomicU32::new(0),
+            id_state: AtomicU64::new(id_seed(address, mark)),
             udp_size: AtomicU32::new(DEFAULT_UDP_SIZE),
             alive: AtomicBool::new(true),
             recv_task: tokio::sync::Mutex::new(None),
@@ -103,26 +137,35 @@ impl UdpTransport {
     }
 
     /// 注册一个本地 query ID，返回 (id, receiver)。ID 分配与登记在同一把锁内完成。
+    ///
+    /// ID 由 xorshift 生成（不是顺序递增），避免上游/旁路攻击者按可预测的序列猜中；
+    /// 同时仍要确保 u16 空间内不重复（pending 表里的 ID 必须唯一）。
     async fn register(&self) -> Result<(u16, oneshot::Receiver<Vec<u8>>)> {
         let mut pending = self.pending.lock().await;
         if pending.len() >= u16::MAX as usize {
             bail!("dns query id exhausted");
         }
-        let start = self.next_id.load(Ordering::Relaxed);
-        let mut next = start;
-        loop {
-            let id = next as u16;
+        for _ in 0..64 {
+            let id = self.next_random_id();
             if let Entry::Vacant(entry) = pending.entry(id) {
-                self.next_id.store(next.wrapping_add(1), Ordering::Relaxed);
                 let (sender, receiver) = oneshot::channel();
                 entry.insert(sender);
                 return Ok((id, receiver));
             }
-            next = next.wrapping_add(1);
-            if next == start {
-                bail!("dns query id exhausted");
+        }
+        // 极端情况下 64 次都撞（pending 表接近满）：退化为线性扫描。
+        for id in 0..=u16::MAX {
+            if let Entry::Vacant(entry) = pending.entry(id) {
+                let (sender, receiver) = oneshot::channel();
+                entry.insert(sender);
+                return Ok((id, receiver));
             }
         }
+        bail!("dns query id exhausted");
+    }
+
+    fn next_random_id(&self) -> u16 {
+        next_xorshift_u16(&self.id_state)
     }
 
     async fn unregister(&self, id: u16) {
@@ -389,5 +432,28 @@ mod tests {
             task.await.unwrap();
         }
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn query_ids_are_not_sequential() {
+        let state = AtomicU64::new(0x1234_5678_9ABC_DEF0);
+        let ids: Vec<u16> = (0..64).map(|_| next_xorshift_u16(&state)).collect();
+        // 连续值不应该是简单的 +1 序列
+        let sequential = ids
+            .windows(2)
+            .filter(|pair| pair[1] == pair[0].wrapping_add(1))
+            .count();
+        assert!(sequential < 4, "IDs 看起来仍是递增的: {ids:?}");
+        // 也不能退化成常量
+        assert!(ids.iter().collect::<std::collections::HashSet<_>>().len() > 32);
+    }
+
+    #[test]
+    fn xorshift_state_never_sticks_at_zero() {
+        let state = AtomicU64::new(1);
+        for _ in 0..1000 {
+            let _ = next_xorshift_u16(&state);
+        }
+        assert_ne!(state.load(Ordering::Relaxed), 0);
     }
 }
