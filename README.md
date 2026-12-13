@@ -32,6 +32,7 @@ sing-box 配置子集的 **Rust 重写内核**，替换 iKuai arm64 路由器上
 | 0.13.5 | 12-13 | UDP 多会话分片重组修复（并发流丢包/串包）、worker 线程默认降到 2（UDP 转发 CPU 约减半） |
 | 0.13.6 | 12-13 | 可用性加固：入站连接/流上限（mixed、direct、tproxy UDP 按 fd 预算自适应）、超长 UDP 报文不再卡住接收循环、DNS 应答校验（防投毒）、HTTP 头注入拦截、nofile 软上限提升 |
 | 0.13.7 | 12-13 | 数据面维护：UDP 已建流内联发送（去掉每包一次任务唤醒，CPU 约 -9%）、DNS 内部 ID 随机化、自环端口拒绝、mixed 握手超时、域名长度校验、Brutal 时间基准 |
+| 0.13.8 | 12-13 | hysteria2 UDP 健康信号：发送致命错误立即标记不健康；持续发包但 15s 收不到任何 UDP（含 ACK）→ 下次请求重连；新增 UDP 发送/错误计数 |
 
 早期里程碑（M1–M8）没有单独打 tag，编号与版本对照见 [docs/scope.md](docs/scope.md)。
 
@@ -59,7 +60,7 @@ tools/pack.sh                                   # → dist/CrashCore-linux-arm64
 
 | 测试 | 覆盖 | 项数 |
 |---|---|---|
-| `cargo test` | 配置合并/校验、路由、cmsg、DNS 报文/应答校验/ID、`.srs`、分片重组、连接限流等单测 | 119 |
+| `cargo test` | 配置合并/校验、路由、cmsg、DNS 报文/应答校验/ID、`.srs`、分片重组、连接限流、UDP 健康等单测 | 120 |
 | `cargo test --test parser_fuzz` | 解析器随机输入不 panic | 2 |
 | `cargo test --test parser_mutation` | 合法样本变异后解析器不 panic（TLS/HTTP/DNS/QUIC） | 1 |
 | `cargo test --test quic_0rtt` | 会话恢复 + 0-RTT 数据 | 1 |

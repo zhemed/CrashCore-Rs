@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -132,6 +132,22 @@ fn monotonic_millis() -> u64 {
         .as_millis() as u64
 }
 
+/// UDP datagram 发送错误是否意味着"这条连接已经不可用"（值得重连）。
+///
+/// quinn 的 `send_datagram` 在发送缓冲满时会**丢弃最旧的 datagram 并返回 Ok**
+/// （`datagrams().send(data, true)`），所以不存在"缓冲满"错误；真正需要重连的是
+/// 连接丢失。`TooLarge`/`Disabled`/`UnsupportedByPeer` 是配置问题，重连也没用。
+fn datagram_error_is_fatal(error: &quinn::SendDatagramError) -> bool {
+    matches!(error, quinn::SendDatagramError::ConnectionLost(_))
+}
+
+/// UDP 发送统计：给健康日志/排障用。
+#[derive(Default)]
+struct UdpCounters {
+    sent: AtomicU64,
+    errors: AtomicU64,
+}
+
 /// 一条已经完成鉴权、可复用的 QUIC 连接。
 pub struct Hysteria2Connection {
     _endpoint: quinn::Endpoint,
@@ -148,8 +164,20 @@ pub struct Hysteria2Connection {
     consecutive_timeouts: AtomicU32,
     /// 最近一次 TCP 流成功收到响应帧的时间（单调毫秒）。
     last_success_ms: std::sync::atomic::AtomicU64,
-    /// 异常计数阈值。
-    unhealthy: AtomicBool,
+    /// UDP 发送计数（排障用）。
+    udp_counters: UdpCounters,
+    /// UDP 活性看门狗（连接被 drop 时中止）。
+    _udp_watchdog: Option<tokio::task::JoinHandle<()>>,
+    /// 连接不健康标记（watchdog 与 TCP 超时共用）。
+    unhealthy: Arc<AtomicBool>,
+}
+
+impl Drop for Hysteria2Connection {
+    fn drop(&mut self) {
+        if let Some(task) = self._udp_watchdog.take() {
+            task.abort();
+        }
+    }
 }
 
 impl Hysteria2Connection {
@@ -357,6 +385,8 @@ impl Hysteria2Client {
         } else {
             None
         };
+        let unhealthy = Arc::new(AtomicBool::new(false));
+        let udp_watchdog = spawn_udp_watchdog(connection.clone(), unhealthy.clone());
         let udp_sessions = Arc::new(Mutex::new(HashMap::new()));
         let udp_defragger = Arc::new(Mutex::new(UdpDefragger::new()));
         let datagram_task = if udp_datagram_size.is_some() {
@@ -383,7 +413,9 @@ impl Hysteria2Client {
             _datagram_task: datagram_task,
             consecutive_timeouts: AtomicU32::new(0),
             last_success_ms: std::sync::atomic::AtomicU64::new(monotonic_millis()),
-            unhealthy: AtomicBool::new(false),
+            unhealthy,
+            udp_counters: UdpCounters::default(),
+            _udp_watchdog: Some(udp_watchdog),
         }))
     }
 
@@ -754,6 +786,53 @@ async fn datagram_loop(
     }
 }
 
+/// UDP 活性看门狗：持续发包但长时间收不到任何 UDP（含 QUIC ACK）时判定连接半死。
+///
+/// 背景：QUIC datagram 不可靠，发送侧缓冲满时会静默丢包；如果底层路径已经黑洞，
+/// 发送仍会"成功"（写进队列），但没有 ACK 回来。TCP 有 `note_stream_timeout` 兜底，
+/// UDP 没有，于是会一直黑洞到 QUIC 空闲超时（30s）。这里用"发了包但 15s 内没有任何
+/// 收到的 UDP"作为信号，标记不健康让下一次请求重连。
+fn spawn_udp_watchdog(
+    connection: quinn::Connection,
+    unhealthy: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        const INTERVAL: Duration = Duration::from_secs(5);
+        const STALL: Duration = Duration::from_secs(15);
+        let stats = connection.stats();
+        let mut anchor_tx = stats.udp_tx.datagrams;
+        let mut anchor_rx = stats.udp_rx.datagrams;
+        let mut stalled_since: Option<std::time::Instant> = None;
+        loop {
+            tokio::time::sleep(INTERVAL).await;
+            if unhealthy.load(Ordering::Relaxed) || connection.close_reason().is_some() {
+                return;
+            }
+            let stats = connection.stats();
+            if stats.udp_rx.datagrams > anchor_rx {
+                // 收到任何 UDP（ACK/数据）就重置锚点。
+                anchor_rx = stats.udp_rx.datagrams;
+                anchor_tx = stats.udp_tx.datagrams;
+                stalled_since = None;
+                continue;
+            }
+            if stats.udp_tx.datagrams > anchor_tx {
+                let since = *stalled_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= STALL {
+                    let sent = stats.udp_tx.datagrams.saturating_sub(anchor_tx);
+                    if !unhealthy.swap(true, Ordering::Relaxed) {
+                        log::warn(&format!(
+                            "hysteria2: sent {sent} UDP datagrams in {}s without any response; marking connection unhealthy so the next request reconnects",
+                            STALL.as_secs()
+                        ));
+                    }
+                    return;
+                }
+            }
+        }
+    })
+}
+
 /// 一条 hysteria2 UDP 会话：每个 tproxy UDP 流一个 sessionID。
 pub struct Hysteria2UdpSession {
     connection: Arc<Hysteria2Connection>,
@@ -801,21 +880,45 @@ impl Hysteria2UdpSession {
         let capacity = self.max_datagram_size.saturating_sub(header_size).max(1);
         if payload.len() <= capacity {
             let datagram = self.build_datagram(packet_id, 0, 1, payload);
-            self.connection
-                .connection
-                .send_datagram(bytes::Bytes::from(datagram))
-                .map_err(std::io::Error::other)?;
+            self.send_datagram(datagram)?;
             return Ok(());
         }
         let total = payload.len().div_ceil(capacity);
         for (index, chunk) in payload.chunks(capacity).enumerate() {
             let datagram = self.build_datagram(packet_id, index as u8, total as u8, chunk);
-            self.connection
-                .connection
-                .send_datagram(bytes::Bytes::from(datagram))
-                .map_err(std::io::Error::other)?;
+            self.send_datagram(datagram)?;
         }
         Ok(())
+    }
+
+    /// 发送一条 QUIC datagram；致命错误时把连接标记为不健康（下一次请求重连）。
+    fn send_datagram(&self, datagram: Vec<u8>) -> std::io::Result<()> {
+        match self
+            .connection
+            .connection
+            .send_datagram(bytes::Bytes::from(datagram))
+        {
+            Ok(()) => {
+                self.connection
+                    .udp_counters
+                    .sent
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(error) => {
+                self.connection
+                    .udp_counters
+                    .errors
+                    .fetch_add(1, Ordering::Relaxed);
+                let fatal = datagram_error_is_fatal(&error);
+                if fatal && !self.connection.unhealthy.swap(true, Ordering::Relaxed) {
+                    log::warn(&format!(
+                        "hysteria2: udp send failed ({error}); marking connection unhealthy so the next request reconnects"
+                    ));
+                }
+                Err(std::io::Error::other(error))
+            }
+        }
     }
 
     pub async fn send(&self, payload: &[u8]) -> std::io::Result<()> {
@@ -1047,6 +1150,21 @@ mod tests {
         assert!(!options.udp_disabled);
         assert_eq!(options.alpn, vec!["h3".to_string()]);
         assert_eq!(options.up_mbps, 100);
+    }
+
+    #[test]
+    fn fatal_datagram_errors_are_connection_lost_only() {
+        let lost = quinn::SendDatagramError::ConnectionLost(quinn::ConnectionError::TimedOut);
+        assert!(datagram_error_is_fatal(&lost));
+        assert!(!datagram_error_is_fatal(
+            &quinn::SendDatagramError::TooLarge
+        ));
+        assert!(!datagram_error_is_fatal(
+            &quinn::SendDatagramError::Disabled
+        ));
+        assert!(!datagram_error_is_fatal(
+            &quinn::SendDatagramError::UnsupportedByPeer
+        ));
     }
 
     #[test]

@@ -119,9 +119,14 @@ iKuai（Cortex-A53）的核间代价与 fd 上限不同，需要真机确认。
 **已排除**：路由器 UDP 接收 socket 丢弃（drops=0）、隧道 TCP 路径（正常）、WAN 直连丢包
 （同速率 3–10%，不会 100%）。
 
-**待查方向**：hysteria2 UDP 会话在服务端的创建/替换（sing-box 日志在 socket 里，未留存）、
-quinn datagram 发送缓冲满时的错误处理（`send_now` 返回 Err 后 tproxy 会删流重建，
-但底层 QUIC 连接若已半死不会触发重连——UDP 没有 TCP 那样的 `note_stream_timeout` 健康信号）。
+**已实现（0.13.8）**：hysteria2 连接新增 UDP 健康信号——
+1. 发送致命错误（`ConnectionLost`）立即标记不健康，下一次请求重连；
+2. 看门狗每 5s 采样 QUIC `udp_tx/udp_rx`：持续发包但 15s 内收不到任何 UDP（含 ACK）
+   就标记不健康（覆盖"发送看似成功、路径已黑洞"的情况，TCP 靠 `note_stream_timeout`
+   兜底，UDP 原来没有）；
+3. 新增 UDP 发送/错误计数，便于下次复现时定位。
+注意：这次的 100% 丢包现象里 TCP 同时是通的，所以看门狗未必会触发那一次；它覆盖的是
+"整条路径半死"的通用场景。根因仍未定位，下次复现时先看计数与是否重连。
 
 **复现方式**：VPS 起 UDP echo，从 LAN 用 2000pps 连发 10–15s；若复现，先看服务端日志与
 客户端是否重建连接。
