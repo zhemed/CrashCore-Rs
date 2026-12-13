@@ -57,36 +57,6 @@ pub fn set_mark(fd: RawFd, mark: u32) -> io::Result<()> {
     setsockopt_int(fd, libc::SOL_SOCKET, libc::SO_MARK, mark as libc::c_int)
 }
 
-/// 尽量把 socket 缓冲放大：先试 `SO_*BUFFORCE`（root 可绕过 sysctl 上限），
-/// 失败再退回普通 `SO_*BUF`（受 `net.core.*mem_max` 限制）。失败不影响功能。
-fn enlarge_socket_buffers(fd: RawFd, recv_bytes: libc::c_int, send_bytes: libc::c_int) {
-    set_sockopt_int_force(fd, libc::SO_RCVBUFFORCE, libc::SO_RCVBUF, recv_bytes);
-    set_sockopt_int_force(fd, libc::SO_SNDBUFFORCE, libc::SO_SNDBUF, send_bytes);
-}
-
-fn set_sockopt_int_force(
-    fd: RawFd,
-    force_opt: libc::c_int,
-    normal_opt: libc::c_int,
-    bytes: libc::c_int,
-) {
-    for opt in [force_opt, normal_opt] {
-        let value = bytes;
-        let rc = unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                opt,
-                &value as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-        if rc == 0 {
-            return;
-        }
-    }
-}
-
 fn new_socket(addr: SocketAddr, kind: libc::c_int) -> io::Result<socket2::Socket> {
     let domain = if addr.is_ipv4() {
         libc::AF_INET
@@ -154,7 +124,8 @@ pub fn create_udp_socket(
     socket
         .bind(&addr.into())
         .with_context(|| format!("bind udp {addr}"))?;
-    enlarge_socket_buffers(socket.as_raw_fd(), 1024 * 1024, 512 * 1024);
+    let _ = socket.set_recv_buffer_size(1024 * 1024);
+    let _ = socket.set_send_buffer_size(512 * 1024);
     socket.set_nonblocking(true)?;
     Ok(socket.into())
 }
@@ -168,12 +139,7 @@ pub fn create_udp_writeback(bind: SocketAddr) -> Result<StdUdpSocket> {
     socket
         .bind(&bind.into())
         .with_context(|| format!("bind writeback {bind}"))?;
-    set_sockopt_int_force(
-        socket.as_raw_fd(),
-        libc::SO_SNDBUFFORCE,
-        libc::SO_SNDBUF,
-        512 * 1024,
-    );
+    let _ = socket.set_send_buffer_size(512 * 1024);
     socket.set_nonblocking(true)?;
     Ok(socket.into())
 }
@@ -185,8 +151,10 @@ pub fn create_udp_client_socket(mark: u32) -> Result<StdUdpSocket> {
         .expect("hard-coded socket address is valid");
     let socket = new_socket(address, libc::SOCK_DGRAM)?;
     set_mark(socket.as_raw_fd(), mark).context("set SO_MARK on quic socket")?;
-    // 100Mbps × 190ms 的 BDP 约 2.4MB，默认 224KB 只有零头，突发时会丢包重传。
-    enlarge_socket_buffers(socket.as_raw_fd(), 2 * 1024 * 1024, 1024 * 1024);
+    // 100Mbps × 190ms 的 BDP 约 2.4MB；默认值（~224KB）只有零头，突发时会丢包重传。
+    // 只设普通 SO_*BUF，实际上限由系统的 net.core.{r,w}mem_max 决定。
+    let _ = socket.set_recv_buffer_size(2 * 1024 * 1024);
+    let _ = socket.set_send_buffer_size(1024 * 1024);
     socket
         .bind(&address.into())
         .context("bind quic client socket")?;
