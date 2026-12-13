@@ -43,3 +43,21 @@ iKuai（Cortex-A53）的核间代价与 fd 上限不同，需要真机确认。
 4. 并发多流 UDP（如 8 条）看新流表 + 负缓存是否正常回收。
 
 **验证**：`tools/test-hy2.sh` 并发项 + 一次单流测速 + 大包注入 + 8 流并发。
+
+**2026-12-13 只读核对结果**（iKuai 192.168.1.1，SSH 只读，未改动/未加压）：
+
+| 项 | 实测 | 结论 |
+|---|---|---|
+| 内核/管理器 | `CrashCore-Rs 0.13.7`，ShellCrash-Rs 2.2.20 | 与仓库一致 |
+| 硬件 | 2 核，236 MB 内存，Linux 5.10.194 | 比预想的 4 核/1GB 更小 |
+| `RLIMIT_NOFILE` | **65535 / 65535** | 管理器 2.2.20 的 `ulimit -Hn/-Sn` 生效 |
+| worker | `threads=2` → 1 worker（`min(2-1,2)`） | 自适应默认值正确 |
+| 资源 | RSS 7.7→8.3 MB，HWM 10.6 MB，fds 47–51，mmap_live 3.7 MB | 远低于 16 MB 目标 |
+| CPU | 5 分钟 0.64 s（≈0.2% 单核） | 空闲开销可忽略 |
+| 日志 | 重启后 WARN/ERROR/FATAL = 0；无 OOM/segfault | 干净 |
+| DNS 实测 | baidu→真实 CN IP；google/apple→fakeip `ttl=1`；hosts 命中 | 主链路正常 |
+| hysteria2 | 已鉴权、`udp_enabled=true`、brutal 12.5 MB/s（100 Mbps） | 与配置一致 |
+| 环境 | r8152 USB 网卡 `dev_watchdog` 栈 + USB reset（9.5h 前）；系统 UDP RcvbufErrors 421/21h | 驱动/硬件侧，与本内核无关 |
+
+**仍需有流量才能验的**（要加压，不属于只读）：UDP 吞吐/pps、8 流并发、>4KB 大包、
+MTU 9000 内网、worker 1/2 对比。建议放在维护窗口做。
