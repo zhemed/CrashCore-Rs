@@ -70,7 +70,8 @@ tools/pack.sh                                   # → dist/CrashCore-linux-arm64
 | `tools/test-quic-sniff.sh` | QUIC SNI、多包 ClientHello、陈旧 fake-ip 覆盖 | 5 |
 | `SB_BIN=/path/to/sing-box tools/test-hy2.sh` | hysteria2 鉴权 / TCP / UDP 分片重组 / 断线重连 | 10 |
 
-端到端脚本需要 root、iptables 与 netns；拓扑：
+性能基准：`tools/bench.sh`（netns + TPROXY，UDP 回显/单向突发，输出 pps 与内核 CPU；
+`--compare <另一个二进制>` 交替跑 3 轮做 A/B）。端到端脚本与基准都需要 root、iptables 与 netns；拓扑：
 
 ```
 宿主机 ── wan ── [ccrouter: crashcore(tproxy)] ── lan ── [cccli: 客户端]
@@ -156,7 +157,7 @@ src/
   cidr.rs tls_client.rs log.rs crash.rs        CIDR、rustls 配置、日志、崩溃诊断
   allocator.rs lib.rs main.rs                  大块内存分配器、库入口、二进制入口
 docs/    scope.md（范围决策）、kernel-interface.md（管理器契约）、backlog.md（待办）
-tools/   build.sh、pack.sh + 6 个端到端测试脚本
+tools/   build.sh、pack.sh、bench.sh + 6 个端到端测试脚本
 tests/   parser_fuzz.rs、quic_0rtt.rs、fixtures/
 ```
 

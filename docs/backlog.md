@@ -26,6 +26,8 @@
 反而要多付一次 16 组 `mmsghdr/iovec/cmsg`（约 5KB 栈）的构造开销。只有入口被打到
 明显高于内核处理能力（如 DDoS）才会攒批，而那种场景本来就该丢包。
 
+**复现方式**：`tools/bench.sh --mode echo|blast`（`--compare` 可做 A/B），数据见上表。
+
 **如果将来要重开**：先证明入口确实在排队（`ss -u -a` 的 Recv-Q 持续 >0，或
 `/proc/net/udp` 的 drops 增长），再考虑持久化 mmsghdr 数组 + 自适应批大小；
 出站方向（direct 收包任务）也可以用 `sendmmsg`，但同样要先证明排队。
