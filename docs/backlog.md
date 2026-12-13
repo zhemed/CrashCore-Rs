@@ -61,17 +61,27 @@ iKuai（Cortex-A53）的核间代价与 fd 上限不同，需要真机确认。
 | hysteria2 | 已鉴权、`udp_enabled=true`、brutal 12.5 MB/s（100 Mbps） | 与配置一致 |
 | 环境 | r8152 USB 网卡 `dev_watchdog` 栈 + USB reset（9.5h 前）；系统 UDP RcvbufErrors 421/21h | 驱动/硬件侧，与本内核无关 |
 
+链路分层（容易混淆，先看这个）：
+
+```
+客户端 --TCP(LAN)--> 路由器 tproxy --hysteria2/QUIC(UDP 443)--> VPS sing-box --TCP--> 目标站
+```
+
+隧道里**没有 TCP**；TCP 只出现在两端（客户端到路由器、VPS 到目标站）。
+所以"TCP 连接上限"限的是 LAN 侧客户端连接，"TCP 重传"也只是本机 TCP 栈的计数，
+都不是隧道指标；隧道侧要看 UDP 计数与 QUIC 行为。
+
 **2026-12-13 线速验收（生产主路由，透明代理 → hysteria2 → VPS → Cloudflare）**：
 
 | 场景 | 结果 |
 |---|---|
 | 6 并发 × 50MB | 300MB / 25.5s = **11.8MB/s ≈ 94.5Mbps**（线路 100Mbps 的 94%） |
 | 2 并发 × 50MB | **89.5Mbps** |
-| 单流 50MB | **72Mbps**（单流受端到端 TCP cwnd/RTT 限制，非内核；netns 里内核单核可跑 180MB/s） |
+| 单流 50MB | **72Mbps**（瓶颈在 VPS→目标站那段 TCP 或对端单连接限速；路由器↔VPS 是 QUIC，单流窗口 4MB/196ms≈163Mbps 仍有余量） |
 | 95Mbps 时内核 CPU | 2.49s / 22s = **11.3% 单核**（整机 5.7%） |
 | 负载中 RSS / 峰值 | 8.8–9.0MB / **HWM 12.1MB**（16MB 预算内，剩 4MB 余量） |
 | fd / 线程 | 40（空闲 32–33）/ 2 |
-| TCP 重传 | 2166 / 23.75M 段 = **0.009%** |
+| 路由器本机 TCP 重传 | 2166 / 23.75M 段 = **0.009%**（这是 LAN 侧客户端连接与路由器自身 TCP；隧道是 QUIC/UDP，重传由 QUIC 负责，不在这个计数器里） |
 | 日志 | 吞吐测试期间 WARN/ERROR = 0 |
 
 连接上限实测：单客户端开 120 条 → **96 条被接住、24 条被拒**，日志有
