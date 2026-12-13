@@ -1,6 +1,6 @@
 # 待办（已知但暂不做的优化）
 
-记录 0.13.5 ~ 0.13.7 之后发现、评估过但没动手的项。每条都带现状数据和验证方式，捡起来时不用重新摸底。
+记录 0.13.5 ~ 0.13.7 之后的评估结论与仍需动手的项。每条都带数据，捡起来时不用重新摸底。
 
 > 已闭环，别再当待办：
 > - 0.13.5：hysteria2 UDP 多会话分片重组、worker 线程默认 2；
@@ -10,21 +10,24 @@
 > - 管理器侧：ShellCrash-Rs 2.2.20 已同步内核 0.13.7，并在守护脚本里抬 `RLIMIT_NOFILE`
 >   （`ulimit -Hn/-Sn`）和把重启退避改为 3s/15s/300s。
 
-## 1. UDP 数据面第二阶段：recvmmsg/sendmmsg 批处理
+## 1. 已评估、不采用：UDP recvmmsg/sendmmsg 批处理
 
-**现状**：第一阶段的"内联发送"已完成——已建流不再走 mpsc + 每流发送任务，收包循环直接
-`try_send`。实测 100k 包、2 worker：**13.5µs/包 → 12.2µs/包（CPU 约 -9%）**，pps 116–128k → 126–129k。
-剩余成本主要是每包 4 次 syscall（2 recv + 2 send）+ 2 次任务唤醒（收包循环、出站收包任务）。
+**结论**：实测无效，已回退（不引入这批 unsafe 代码）。
 
-**做法**：`OrigDstSocket` 增加 `recvmmsg` 批量收包（一次取 N 个，连同 cmsg 原始目的地址），
-出站回包侧用 `sendmmsg`；需要保证每包的打点/计数语义不变。预期再省 15~20%，达不到数量级变化。
+**实测**（同一 aarch64 8 核 VM、netns + TPROXY、2 worker、每次 100k 包）：
 
-**位置**：`src/net/mod.rs`（`recvmsg_orig_dst`/`OrigDstSocket`）、`src/inbound/tproxy.rs`
-（`serve_udp` 的收包循环）、`src/outbound.rs`（direct 收包任务）。
+| 负载 | 单包 `recvmsg`（0.13.7） | `recvmmsg` 16/批 | 结论 |
+|---|---|---|---|
+| 请求-响应回显（64 窗口） | 1.30–1.38s | 1.27–1.66s（中位 1.44s） | 略差 |
+| 单向突发 100k 包 | 0.82–0.88s | 0.72–1.05s（中位 0.86s） | 持平 |
 
-**风险**：unsafe 的 cmsg/iovec 批处理容易写错；建议单开一轮并补边界单测。
+**原因**：入口根本不排队——内核这条路径能跑 20 万 pps 以上，而线速 1Gbps 只有 8 万 pps
+（1200B），`recvmmsg` 每次只能拿到 1–2 个包，反而要多付一次 16 组 `mmsghdr/iovec/cmsg`
+（约 5KB 栈）的构造开销。只有入口被打到 >20 万 pps 才会攒批，而那种场景本来就是丢弃。
 
-**验证**：同机 netns + TPROXY 基准（`/tmp/ccbench/bench2.sh` 思路），对比 µs/包 与 pps。
+**如果将来要重开**：先证明入口确实在排队（`ss -u -a` 的 Recv-Q 持续 >0，或
+`/proc/net/udp` 的 drops 增长），再考虑持久化 mmsghdr 数组 + 自适应批大小；
+出站方向（direct 收包任务）也可以用 `sendmmsg`，但同样要先证明排队。
 
 ## 2. 路由器真机复核（0.13.5 ~ 0.13.7 的默认值）
 
@@ -33,8 +36,8 @@ iKuai（Cortex-A53）的核间代价与 fd 上限不同，需要真机确认。
 
 **做法**：
 1. 用 `CRASHCORE_WORKER_THREADS=1/2/4` 各跑一轮，对比 UDP 并发回显、单流吞吐、RSS、CPU；
-2. 确认 `RLIMIT_NOFILE` 实际值（启动日志 `RLIMIT_NOFILE soft limit` 或 `/proc/PID/limits`），
-   若硬上限只有 1024，按第 3 条让管理器抬到 4096；
+2. 确认 `RLIMIT_NOFILE` 实际值（启动日志 `RLIMIT_NOFILE soft limit` 或 `/proc/PID/limits`）：
+   管理器 2.2.20 的守护脚本已 `ulimit -Hn/-Sn 65535`，确认内核拿到的是 65535 而不是 1024；
 3. 在 MTU 9000 的内网发一个大 UDP 包，确认不再拖慢其它 UDP 流量；
 4. 并发多流 UDP（如 8 条）看新流表 + 负缓存是否正常回收。
 
