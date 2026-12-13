@@ -117,7 +117,7 @@ CGO: disabled
 
 ```sh
 # 单元测试
-cargo test                                  # 106 项单测（另有 tests/parser_fuzz.rs 2 项、tests/quic_0rtt.rs 1 项）
+cargo test                                  # 120 项单测（另有 tests/parser_fuzz.rs 2 项、tests/parser_mutation.rs 1 项）
 # 端到端（需 root / iptables / netns）
 tools/test-tproxy.sh                        # 9 项：TProxy TCP+UDP、SO_MARK、透明写回
 tools/test-dns.sh                           # 12 项：fakeip/hosts/.srs/缓存/reverse_mapping 等
@@ -139,7 +139,7 @@ SB_BIN=/path/to/sing-box tools/test-hy2.sh  # 10 项：hysteria2 TCP/UDP/分片/
 - `mixed` 入站（0.9.0 起）：HTTP 代理每条连接只处理一个请求（带 `Connection: close`），
   SOCKS5 UDP ASSOCIATE 不支持 FRAG 分片、只接受同 IP 客户端；
 - 出站只有 `hysteria2` 一种代理协议（不支持 ss/vmess/trojan 等）；
-- hysteria2 不做 salamander 混淆与端口跳跃；0-RTT 已实现（0.11.0 起），服务端开启时生效，
+- hysteria2 不做 salamander 混淆与端口跳跃；0-RTT 在 0.13.10 移除（服务端默认不接受早数据，尝试只会被拒后回退），
   未开启则回落完整握手；
 - DNS 服务器 `detour`（经代理查询）不支持；`tls`/`https` 证书校验走内置 webpki 根，
   可用 `tls.insecure` 关闭。

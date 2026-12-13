@@ -12,7 +12,7 @@ L0 与 L1 只差约 1.5k 行，但 L0 会在 UDP / 嗅探 / 自动选路三处�
 | 模块 | 范围 |
 |---|---|
 | 入站 | `tproxy`（TCP + UDP，IPv4）、`direct`（DNS 劫持口，TCP+UDP）、`mixed`（HTTP + SOCKS5，含认证） |
-| 出站 | `hysteria2`（QUIC + h3 鉴权 + TLS + TCP/UDP + Brutal + 0-RTT）、`direct`、`block`、最小 `selector` |
+| 出站 | `hysteria2`（QUIC + h3 鉴权 + TLS + TCP/UDP + Brutal）、`direct`、`block`、最小 `selector` |
 | DNS | `udp`/`tcp`/`tls`/`https` 上游、`fakeip`、`hosts`、域名规则、本地 `.srs`、缓存、`reverse_mapping` |
 | 路由 | `hijack-dns`、`sniff`（TLS/HTTP/QUIC SNI）、`route`/`reject`、`final`（CN 分流由 iptables ipset 负责） |
 | 平台 | IPv4-only、musl 静态、aarch64（iKuai arm64） |

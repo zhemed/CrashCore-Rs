@@ -26,7 +26,7 @@ use super::packet::{self, UdpDefragger};
 use super::protocol::{self, UdpMessage};
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-/// h3 鉴权（含 0-RTT 重试）的超时。
+/// h3 鉴权的超时。
 const AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 /// 建立连接（DNS + QUIC + 鉴权）的总超时。
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
@@ -223,7 +223,7 @@ impl Hysteria2Connection {
 pub struct Hysteria2Client {
     options: Hysteria2Options,
     state: tokio::sync::Mutex<Option<Arc<Hysteria2Connection>>>,
-    /// TLS/QUIC 客户端配置（含会话票据缓存）：跨重连复用，支持 TLS 恢复与 0-RTT。
+    /// TLS/QUIC 客户端配置（含会话票据缓存）：跨重连复用，走 1-RTT 的 TLS 恢复。
     client_config: tokio::sync::Mutex<Option<quinn::ClientConfig>>,
     /// Brutal 拥塞控制的实时速率（bytes/s；0 = Reno fallback）。
     brutal: BrutalConfig,
@@ -328,13 +328,14 @@ impl Hysteria2Client {
     }
 
     fn build_client_config(&self) -> Result<quinn::ClientConfig> {
-        let mut rustls_config = crate::tls_client::build_client_config(
+        let rustls_config = crate::tls_client::build_client_config(
             &self.options.server_name,
             self.options.insecure,
             &self.options.alpn,
         )?;
-        // 允许 QUIC 0-RTT：rustls 需要显式开启，quinn 才会在会话恢复时尝试 0-RTT。
-        rustls_config.enable_early_data = true;
+        // 不开启 TLS early data / QUIC 0-RTT：sing-box 服务端默认不接受 early data，
+        // 尝试 0-RTT 只会被拒后回退，白费一次往返；且早数据可被重放。
+        // 会话票据仍保留，重连走 1-RTT 的 TLS 恢复。
         let quic_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(rustls_config)
             .context("build quinn crypto config")?;
         let mut client_config = quinn::ClientConfig::new(Arc::new(quic_crypto));
@@ -367,7 +368,7 @@ impl Hysteria2Client {
     }
 
     /// 获取（并缓存）TLS/QUIC 客户端配置：复用同一份 rustls 会话票据缓存，
-    /// 让重连走 TLS 恢复（1-RTT / 0-RTT），不再每次重新完整握手。
+    /// 让重连走 1-RTT 的 TLS 恢复，不再每次重新完整握手。
     async fn client_config(&self) -> Result<quinn::ClientConfig> {
         let mut guard = self.client_config.lock().await;
         if let Some(config) = guard.as_ref() {
@@ -450,49 +451,29 @@ impl Hysteria2Client {
 
     /// 建立 QUIC 连接并完成 h3 鉴权。
     ///
-    /// 会话票据缓存复用后可尝试 0-RTT；若服务端拒绝 0-RTT（鉴权失败），
-    /// 自动回退一次完整握手，保证正确性。
+    /// 只用 1-RTT（会话票据复用走 TLS 恢复）；不尝试 0-RTT，见 `client_config` 的说明。
     async fn establish(
         &self,
         resolver: &Resolver,
     ) -> Result<(quinn::Endpoint, quinn::Connection, AuthResult)> {
-        let mut allow_0rtt = true;
-        loop {
-            let (endpoint, connection, used_0rtt) =
-                self.establish_connection(resolver, allow_0rtt).await?;
-            let auth_result =
-                match tokio::time::timeout(AUTH_TIMEOUT, self.authenticate(&connection)).await {
-                    Ok(result) => result,
-                    Err(_) => Err(anyhow::anyhow!(
-                        "hysteria2: authentication timeout after {}s",
-                        AUTH_TIMEOUT.as_secs()
-                    )),
-                };
-            match auth_result {
-                Ok(authenticated) => return Ok((endpoint, connection, authenticated)),
-                Err(err) if used_0rtt => {
-                    log::warn(&format!(
-                        "hysteria2: 0-RTT authentication failed ({err:#}), retrying with full handshake"
-                    ));
-                    connection.close(0u32.into(), b"0-rtt rejected");
-                    drop(endpoint);
-                    if allow_0rtt {
-                        allow_0rtt = false;
-                        continue;
-                    }
-                    return Err(err);
-                }
-                Err(err) => return Err(err),
-            }
-        }
+        let (endpoint, connection) = self.establish_connection(resolver).await?;
+        let auth_result =
+            match tokio::time::timeout(AUTH_TIMEOUT, self.authenticate(&connection)).await {
+                Ok(result) => result,
+                Err(_) => Err(anyhow::anyhow!(
+                    "hysteria2: authentication timeout after {}s",
+                    AUTH_TIMEOUT.as_secs()
+                )),
+            };
+        let authenticated = auth_result?;
+        Ok((endpoint, connection, authenticated))
     }
 
-    /// 只负责 QUIC 连接（不鉴权），返回是否使用了 0-RTT。
+    /// 只负责 QUIC 连接（不鉴权）。
     async fn establish_connection(
         &self,
         resolver: &Resolver,
-        allow_0rtt: bool,
-    ) -> Result<(quinn::Endpoint, quinn::Connection, bool)> {
+    ) -> Result<(quinn::Endpoint, quinn::Connection)> {
         if self.options.obfs.is_some() {
             bail!("hysteria2 obfs (salamander) is not implemented yet (M5 stage 3)");
         }
@@ -520,40 +501,14 @@ impl Hysteria2Client {
             .connect_with(client_config, server_address, &server_name)
             .with_context(|| format!("start quic connection to {server_address}"))?;
 
-        let (connection, used_0rtt) = if allow_0rtt {
-            match connecting.into_0rtt() {
-                Ok((connection, accepted)) => {
-                    log::debug("hysteria2: attempting 0-RTT (session resumption)");
-                    tokio::spawn(async move {
-                        if accepted.await {
-                            log::debug("hysteria2: 0-RTT accepted by server");
-                        } else {
-                            log::warn("hysteria2: 0-RTT rejected by server");
-                        }
-                    });
-                    (connection, true)
-                }
-                Err(connecting) => (
-                    tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
-                        .await
-                        .context("quic handshake timeout")?
-                        .context("quic handshake")?,
-                    false,
-                ),
-            }
-        } else {
-            (
-                tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
-                    .await
-                    .context("quic handshake timeout")?
-                    .context("quic handshake")?,
-                false,
-            )
-        };
+        let connection = tokio::time::timeout(HANDSHAKE_TIMEOUT, connecting)
+            .await
+            .context("quic handshake timeout")?
+            .context("quic handshake")?;
         log::debug(&format!(
-            "hysteria2: quic connected, remote={server_address}, 0-rtt={used_0rtt}"
+            "hysteria2: quic connected, remote={server_address}"
         ));
-        Ok((endpoint, connection, used_0rtt))
+        Ok((endpoint, connection))
     }
 
     async fn authenticate(&self, connection: &quinn::Connection) -> Result<AuthResult> {

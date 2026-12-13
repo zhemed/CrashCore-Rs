@@ -12,7 +12,7 @@ sing-box 配置子集的 **Rust 重写内核**，替换 iKuai arm64 路由器上
 | 模块 | 实现 |
 |---|---|
 | 入站 | `tproxy`（TCP + UDP，IPv4，原始目的地址 / `SO_MARK` / UDP 透明写回）、`direct`（DNS 劫持口）、`mixed`（HTTP 代理 + SOCKS5，同端口按首字节 `0x05` 分流；HTTP CONNECT/普通 HTTP 转发、SOCKS5 CONNECT/UDP ASSOCIATE、可选用户名密码认证） |
-| 出站 | `hysteria2`（QUIC + h3 鉴权 + TLS + TCP/UDP + **Brutal** + TLS 会话恢复/0-RTT + 自动重连）、`direct`、`block`、`selector` |
+| 出站 | `hysteria2`（QUIC + h3 鉴权 + TLS + TCP/UDP + **Brutal** + TLS 会话恢复 + 自动重连）、`direct`、`block`、`selector` |
 | DNS | UDP/TCP/DoT/DoH 上游、`fakeip`（分配/反查/TTL 改写，容量可配）、`hosts`、`domain`/`domain_suffix`/`domain_keyword`/`domain_regex`、本地 `.srs` 规则集、`ip_accept_any`、缓存（`independent_cache`/TTL）、`reverse_mapping`、IPv4-only 策略 |
 | 路由 | `hijack-dns`、`sniff`（TCP：TLS SNI / HTTP Host；UDP：**QUIC Initial SNI**，含跨包 ClientHello 重组与陈旧 fake-ip 覆盖）、`route`/`reject`、`final`（CN 分流由 iptables ipset 负责，内核不参与） |
 | 平台 | IPv4-only、musl 静态、aarch64（iKuai arm64） |
@@ -34,6 +34,7 @@ sing-box 配置子集的 **Rust 重写内核**，替换 iKuai arm64 路由器上
 | 0.13.7 | 12-13 | 数据面维护：UDP 已建流内联发送（去掉每包一次任务唤醒，CPU 约 -9%）、DNS 内部 ID 随机化、自环端口拒绝、mixed 握手超时、域名长度校验、Brutal 时间基准 |
 | 0.13.8 | 12-13 | hysteria2 UDP 健康信号：发送致命错误立即标记不健康；持续发包但 15s 收不到任何 UDP（含 ACK）→ 下次请求重连；新增 UDP 发送/错误计数 |
 | 0.13.9 | 12-13 | 高 RTT 单流吞吐：QUIC 接收窗口 4MB/6MB → **8MB/16MB**（200ms RTT 下单流 17.3→22.5MB/s，与 Go sing-box 持平）；新增 `CRASHCORE_QUIC_STATS=1` 排障统计 |
+| 0.13.10 | 12-14 | 关闭 0-RTT：sing-box 服务端默认不接受 early data，尝试只会被拒后回退、白费一次往返，且早数据可被重放；重连仍走 1-RTT 的 TLS 恢复 |
 
 早期里程碑（M1–M8）没有单独打 tag，编号与版本对照见 [docs/scope.md](docs/scope.md)。
 
@@ -64,7 +65,6 @@ tools/pack.sh                                   # → dist/CrashCore-linux-arm64
 | `cargo test` | 配置合并/校验、路由、cmsg、DNS 报文/应答校验/ID、`.srs`、分片重组、连接限流、UDP 健康等单测 | 120 |
 | `cargo test --test parser_fuzz` | 解析器随机输入不 panic | 2 |
 | `cargo test --test parser_mutation` | 合法样本变异后解析器不 panic（TLS/HTTP/DNS/QUIC） | 1 |
-| `cargo test --test quic_0rtt` | 会话恢复 + 0-RTT 数据 | 1 |
 | `tools/test-tproxy.sh` | TProxy TCP/UDP、`SO_MARK`、透明写回 | 9 |
 | `tools/test-dns.sh` | fakeip / hosts / 域名规则 / `.srs` / 缓存 / reverse_mapping / ipv4_only | 12 |
 | `tools/test-sniff.sh` | TLS SNI / HTTP Host / 字节回填 / 分片 ClientHello | 10 |
@@ -134,7 +134,7 @@ CLI、版本号、配置子集、日志格式与崩溃诊断见 [docs/kernel-int
    keep-alive 多请求复用；SOCKS5 UDP ASSOCIATE 只接受与 TCP 控制连接同 IP 的客户端，
    不支持 FRAG 分片。
 9. hysteria2 单连接复用于所有 TCP/UDP 流，连接失效自动丢弃并重连一次；Brutal 速率取 auth 响应的
-   服务端接收带宽（服务端要求自动探测时回退 Reno）；0-RTT 在服务端开启时生效，否则回落完整握手；
+   服务端接收带宽（服务端要求自动探测时回退 Reno）；不开启 0-RTT（sing-box 服务端默认不接受早数据，尝试只会被拒后回退）；
    salamander 混淆与端口跳跃不做。
 10. DNS 上游支持 `udp`/`tcp`/`tls`(DoT)/`https`(DoH)；服务器的 `detour`（经代理查询）不支持，
    忽略 `detour` 并直连查询（只记 debug）；fakeip 只有 IPv4 段（`inet6_range` 忽略）。
@@ -161,7 +161,7 @@ src/
   allocator.rs lib.rs main.rs                  大块内存分配器、库入口、二进制入口
 docs/    scope.md（范围决策）、kernel-interface.md（管理器契约）、backlog.md（待办）
 tools/   build.sh、pack.sh、bench.sh、soak.sh + 6 个端到端测试脚本
-tests/   parser_fuzz.rs、quic_0rtt.rs、fixtures/
+tests/   parser_fuzz.rs、parser_mutation.rs、fixtures/
 ```
 
 ## 许可证

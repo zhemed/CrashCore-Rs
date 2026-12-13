@@ -2,7 +2,7 @@
 //!
 //! - QUIC + h3 鉴权 + TLS，TCP 流转发；
 //! - UDP datagram（会话 / 分片 / 重组）；
-//! - Brutal 拥塞控制、TLS 会话恢复 / 0-RTT、QUIC 连接复用。
+//! - Brutal 拥塞控制、TLS 会话恢复（1-RTT）、QUIC 连接复用。
 //!
 //! salamander 混淆与端口跳跃（server_ports）按决定不做。
 
