@@ -34,8 +34,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(25);
 const TCP_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(10);
-const STREAM_RECEIVE_WINDOW: u64 = 4 * 1024 * 1024;
-const CONNECTION_RECEIVE_WINDOW: u64 = 6 * 1024 * 1024;
+/// 单流接收窗口必须大于「目标带宽 × RTT」的 BDP，否则单流吞吐被窗口卡死。
+/// 200Mbps × 200ms ≈ 5MB；取 8MB 留 1.6× 余量。实测（200ms netem、200/200）：
+/// 4MB 时单流 17.3MB/s，8MB 时 22.5–23.8MB/s，与 Go sing-box 持平。
+/// 窗口是信用上限而非预分配，实际内存占用由 BDP 决定。
+const STREAM_RECEIVE_WINDOW: u64 = 8 * 1024 * 1024;
+/// 连接接收窗口：多条流并发时共享，取单流窗口的 2×。
+const CONNECTION_RECEIVE_WINDOW: u64 = 16 * 1024 * 1024;
 const MBPS_TO_BPS: u64 = 125_000;
 
 #[derive(Debug, Clone)]
@@ -385,6 +390,30 @@ impl Hysteria2Client {
         } else {
             None
         };
+        // 排障开关：CRASHCORE_QUIC_STATS=1 时每秒打印 RTT/cwnd/丢包/收发字节，
+        // 用于定位「窗口/拥塞/MTU」类吞吐问题；不设置时没有任何额外开销。
+        if std::env::var_os("CRASHCORE_QUIC_STATS").is_some() {
+            let stats_conn = connection.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if stats_conn.close_reason().is_some() {
+                        break;
+                    }
+                    let s = stats_conn.stats();
+                    log::info(&format!(
+                        "quic stats: rtt={:?} min_rtt={:?} cwnd={} sent={} lost={} rx_bytes={} tx_bytes={}",
+                        s.path.rtt,
+                        s.path.min_rtt,
+                        s.path.cwnd,
+                        s.path.sent_packets,
+                        s.path.lost_packets,
+                        s.udp_rx.bytes,
+                        s.udp_tx.bytes
+                    ));
+                }
+            });
+        }
         let unhealthy = Arc::new(AtomicBool::new(false));
         let udp_watchdog = spawn_udp_watchdog(connection.clone(), unhealthy.clone());
         let udp_sessions = Arc::new(Mutex::new(HashMap::new()));

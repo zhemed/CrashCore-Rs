@@ -33,6 +33,7 @@ sing-box 配置子集的 **Rust 重写内核**，替换 iKuai arm64 路由器上
 | 0.13.6 | 12-13 | 可用性加固：入站连接/流上限（mixed、direct、tproxy UDP 按 fd 预算自适应）、超长 UDP 报文不再卡住接收循环、DNS 应答校验（防投毒）、HTTP 头注入拦截、nofile 软上限提升 |
 | 0.13.7 | 12-13 | 数据面维护：UDP 已建流内联发送（去掉每包一次任务唤醒，CPU 约 -9%）、DNS 内部 ID 随机化、自环端口拒绝、mixed 握手超时、域名长度校验、Brutal 时间基准 |
 | 0.13.8 | 12-13 | hysteria2 UDP 健康信号：发送致命错误立即标记不健康；持续发包但 15s 收不到任何 UDP（含 ACK）→ 下次请求重连；新增 UDP 发送/错误计数 |
+| 0.13.9 | 12-13 | 高 RTT 单流吞吐：QUIC 接收窗口 4MB/6MB → **8MB/16MB**（200ms RTT 下单流 17.3→22.5MB/s，与 Go sing-box 持平）；新增 `CRASHCORE_QUIC_STATS=1` 排障统计 |
 
 早期里程碑（M1–M8）没有单独打 tag，编号与版本对照见 [docs/scope.md](docs/scope.md)。
 
