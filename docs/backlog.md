@@ -163,6 +163,18 @@ Rust 内核 7.7–10.5MB/s，Go sing-box 11.5–12.8MB/s；用户侧对比数据
 窗口是信用上限不是预分配，实际内存由 BDP 决定；大窗口下 RSS 峰值仍在 16MB 目标内。
 另加 `CRASHCORE_QUIC_STATS=1`：每秒打印 RTT/cwnd/丢包/收发字节，便于下次定位。
 
+**2026-12-13 真机部署验证（OpenWrt，手动替换内核包）**：
+
+- 替换：`/usr/share/ShellCrash/CrashCore.tar.gz` → 0.13.9（内层 sha256 `b59bdc43…`），
+  `crash -s stop/start` 重启；回滚包 `/tmp/CrashCore-0.13.8.bak`；`configs/ShellCrash.cfg` 的
+  `core_v` 同步为 0.13.9；
+- 同形状对比（5×100MB 串行，生产 mixed 7890）：0.13.8 **8.7MB/s** → 0.13.9 **11.16MB/s**（+28%）；
+- 单连接 500MB（Range 单流）：**11.66MB/s = 93Mbps**，45s，CPU 14.7% 单核，RSS 9.3MB / HWM 20.0MB；
+- 日志 0 WARN/ERROR。
+
+> 注：该 OpenWrt 镜像没有 iptables/kmod-ipt-*，管理器的 tproxy/DNS 规则从未生效
+> （局域网直连）；这是管理器与 OpenWrt 24.10 的平台兼容问题，见下方待办。
+
 ## 4. 待观察：UDP 洪泛后偶发整段丢包
 
 **现象**：两次高 rate UDP 测试（瞬时 2048 包 / 2000pps×15s）整段 100% 丢包，持续到测试结束，
