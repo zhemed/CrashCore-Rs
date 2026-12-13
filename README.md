@@ -133,7 +133,7 @@ CLI、版本号、配置子集、日志格式与崩溃诊断见 [docs/kernel-int
    服务端接收带宽（服务端要求自动探测时回退 Reno）；0-RTT 在服务端开启时生效，否则回落完整握手；
    salamander 混淆与端口跳跃不做。
 10. DNS 上游支持 `udp`/`tcp`/`tls`(DoT)/`https`(DoH)；服务器的 `detour`（经代理查询）不支持，
-   记 warning 后直连查询；fakeip 只有 IPv4 段（`inet6_range` 忽略）。
+   忽略 `detour` 并直连查询（只记 debug）；fakeip 只有 IPv4 段（`inet6_range` 忽略）。
 11. 远程 `rule_set`（remote + url）不支持，需改用本地 `.srs`；`.srs` 只解析域名/IP/端口类条件，
     AdGuard 规则项、逻辑规则、网卡地址项会报错。
 12. 目标端口若等于本进程任一入站端口（7890/7893/1053 等），直接拒绝（防自环）；

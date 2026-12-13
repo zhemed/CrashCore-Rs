@@ -62,7 +62,7 @@ CrashCore -h / --help
 | DNS 策略 | `ipv4_only`（推荐）/`prefer_ipv4` | IPv4-only 内核建议 `ipv4_only`；AAAA 查询返回空 |
 | fakeip | `inet4_range`；可选 `cache_capacity`（映射上限，0=默认 16384，FIFO 淘汰） | **不要写 `inet6_range`**（内核会忽略，但没必要） |
 | DNS 规则 | `domain`/`domain_suffix`/`domain_keyword`/`domain_regex`/`query_type`/`rule_set`/`inbound`/`ip_accept_any`/`rewrite_ttl`/`strategy`/`disable_cache`/`server`/`action` | 规则里的 `rewrite_ttl` 会生效（生产 fakeip 规则用 `rewrite_ttl:1`，避免客户端缓存旧 fake IP） |
-| DNS detour | 不支持（会记 warning 后直连查询） | SC 若想 DNS 走代理，目前做不到；fakeip 模式下 A/AAAA 基本不走 upstream，影响小 |
+| DNS detour | 不支持（忽略 `detour`，只记 debug，直连查询） | SC 若想 DNS 走代理，目前做不到；fakeip 模式下 A/AAAA 基本不走 upstream，影响小 |
 | 路由规则 | `inbound`/`domain`/`domain_suffix`/`domain_keyword`/`domain_regex`/`ip_cidr`/`rule_set`/`protocol`/`sniffer`/`port`/`network` + action `hijack-dns`/`sniff`/`route`/`reject` | `rule_set` 只支持**本地 binary .srs**，不支持 remote URL；`sniff` 对 TCP 嗅 TLS/HTTP、对 UDP 嗅 QUIC（`sniffer: ["quic"]` 或默认） |
 | 其他 | `log`、`route.final`/`default_mark`/`default_domain_resolver`、`certificate`（接受但不读取，内核用内置 webpki 根） | 未知顶层字段会被忽略；未知枚举值会报错 |
 
