@@ -35,6 +35,7 @@ sing-box 配置子集的 **Rust 重写内核**，替换 iKuai arm64 路由器上
 | 0.13.8 | 12-13 | hysteria2 UDP 健康信号：发送致命错误立即标记不健康；持续发包但 15s 收不到任何 UDP（含 ACK）→ 下次请求重连；新增 UDP 发送/错误计数 |
 | 0.13.9 | 12-13 | 高 RTT 单流吞吐：QUIC 接收窗口 4MB/6MB → **8MB/16MB**（200ms RTT 下单流 17.3→22.5MB/s，与 Go sing-box 持平）；新增 `CRASHCORE_QUIC_STATS=1` 排障统计 |
 | 0.13.10 | 12-14 | 关闭 0-RTT：sing-box 服务端默认不接受 early data，尝试只会被拒后回退、白费一次往返，且早数据可被重放；重连仍走 1-RTT 的 TLS 恢复 |
+| 0.13.11 | 12-14 | socket 缓冲放大：QUIC 客户端 `SO_RCVBUF` 2MB / `SO_SNDBUF` 1MB（FORCE 绕过 sysctl 上限），入站/写回 socket 同步放大；100Mbps×190ms 的 BDP 约 2.4MB，默认 224KB 会丢包重传 |
 
 早期里程碑（M1–M8）没有单独打 tag，编号与版本对照见 [docs/scope.md](docs/scope.md)。
 
